@@ -1,10 +1,67 @@
 
 local REDNET_PROTOCOL = "zerofusion"
+local WIFI_DOMAIN = "zerofusion.local"
+local WIFI_SSID = "ZeroFusion"
+local WIFI_PASSWORD = ""
+local WIFI_CONFIG_PATH = "/zerofusion-client.cfg"
 local rednetModem = peripheral.find("modem")
-if not rednetModem then
-    error("No modem found for rednet")
+if rednetModem then
+    rednet.open(peripheral.getName(rednetModem))
 end
-rednet.open(peripheral.getName(rednetModem))
+
+local wifiOk, wifiModule = pcall(require, "wifi")
+local hasWifi = wifiOk and type(wifiModule) == "table"
+if hasWifi and fs.exists(WIFI_CONFIG_PATH) then
+    local file = fs.open(WIFI_CONFIG_PATH, "r")
+    if file then
+        local ok, saved = pcall(textutils.unserialize, file.readAll())
+        file.close()
+        if ok and type(saved) == "table" then
+            if type(saved.domain) == "string" then WIFI_DOMAIN = saved.domain end
+            if type(saved.ssid) == "string" then WIFI_SSID = saved.ssid end
+            if type(saved.password) == "string" then WIFI_PASSWORD = saved.password end
+        end
+    end
+end
+if hasWifi and not fs.exists(WIFI_CONFIG_PATH) then
+    print("Enter the Wi-Fi router login:")
+    write("SSID: ")
+    WIFI_SSID = read()
+    if WIFI_SSID == "" then
+        error("Wi-Fi router SSID cannot be empty.")
+    end
+    print("Enter the Wi-Fi router password (leave empty for an open network):")
+    write("Password: ")
+    WIFI_PASSWORD = read("*")
+
+    local file = fs.open(WIFI_CONFIG_PATH, "w")
+    if file then
+        file.write(textutils.serialize({
+            domain = WIFI_DOMAIN,
+            ssid = WIFI_SSID,
+            password = WIFI_PASSWORD
+        }))
+        file.close()
+    end
+end
+
+local wifi
+do
+    if hasWifi then
+        wifi = wifiModule
+        if type(wifi.connect) == "function" then
+            local connected, connectError = wifi.connect(WIFI_SSID, WIFI_PASSWORD)
+            if not connected then
+                print("Wi-Fi connection unavailable: "
+                    .. tostring(connectError or "unknown error"))
+            elseif connectError then
+                print("Wi-Fi warning: " .. tostring(connectError))
+            end
+        end
+    else
+        print("Wi-Fi module unavailable: " .. tostring(wifiModule))
+    end
+end
 
 local monitor = peripheral.find("monitor")
 if not monitor then
@@ -21,6 +78,8 @@ local TritiumAmt = 0
 local SleepMode = false
 local AlertMode = false
 local connected = false
+local rednetConnected = false
+local wifiConnected = false
 local OverclockMode = false
 
 local width, height = monitor.getSize()
@@ -53,31 +112,72 @@ local function prettyTemp(value)
     end
 end
 
+local function applyTelemetry(message)
+    if type(message) ~= "table"
+        or type(message.energy) ~= "number"
+        or type(message.cap) ~= "number"
+        or type(message.netenergy) ~= "number"
+        or type(message.netcap) ~= "number"
+        or type(message.plasmaTemp) ~= "number"
+        or type(message.DeuteriumAmt) ~= "number"
+        or type(message.TritiumAmt) ~= "number" then
+        return false
+    end
+    energy = message.energy
+    cap = message.cap
+    nenergy = message.netenergy
+    ncap = message.netcap
+    plasmaTemp = message.plasmaTemp
+    DeuteriumAmt = message.DeuteriumAmt
+    TritiumAmt = message.TritiumAmt
+    SleepMode = message.SleepMode == true
+    OverclockMode = message.OverclockMode == true
+    AlertMode = message.AlertMode == true
+    return true
+end
+
+local function updateConnected()
+    connected = rednetConnected or wifiConnected
+end
+
 local function receivedata()
     while true do
-        local _, message = rednet.receive(REDNET_PROTOCOL, 2)
-        if type(message) == "table"
-            and type(message.energy) == "number"
-            and type(message.cap) == "number"
-            and type(message.netenergy) == "number"
-            and type(message.netcap) == "number"
-            and type(message.plasmaTemp) == "number"
-            and type(message.DeuteriumAmt) == "number"
-            and type(message.TritiumAmt) == "number" then
-            connected = true
-            energy = message.energy
-            cap = message.cap
-            nenergy = message.netenergy
-            ncap = message.netcap
-            plasmaTemp = message.plasmaTemp
-            DeuteriumAmt = message.DeuteriumAmt
-            TritiumAmt = message.TritiumAmt
-            SleepMode = message.SleepMode
-            OverclockMode = message.OverclockMode
-            AlertMode = message.AlertMode
+        local valid = false
+        if rednetModem then
+            local _, message = rednet.receive(REDNET_PROTOCOL, 2)
+            valid = applyTelemetry(message)
         else
-            connected = false
+            sleep(0.1)
         end
+        rednetConnected = valid
+        updateConnected()
+    end
+end
+
+local function receiveWifiData()
+    if not wifi or type(wifi.receive) ~= "function" then return end
+    local previousError
+    while true do
+        local sent, sendError = wifi.send(WIFI_DOMAIN, {
+            protocol = REDNET_PROTOCOL, type = "telemetry",
+        })
+        local packet, receiveError
+        if sent then
+            packet, receiveError = wifi.receive(2)
+        else
+            receiveError = sendError or "Could not request telemetry."
+        end
+        if receiveError and receiveError ~= previousError then
+            print("Wi-Fi telemetry failed: " .. tostring(receiveError))
+        end
+        previousError = receiveError
+        local valid = false
+        if type(packet) == "table" and packet.domain == WIFI_DOMAIN:lower() then
+            valid = applyTelemetry(packet.message)
+        end
+        wifiConnected = valid
+        updateConnected()
+        sleep(0.5)
     end
 end
 
@@ -166,4 +266,5 @@ local function alert()
 end
 
 print("Client Loaded")
-parallel.waitForAll(receivedata, printdata, alert)
+print("Wi-Fi domain: " .. WIFI_DOMAIN)
+parallel.waitForAll(receivedata, receiveWifiData, printdata, alert)

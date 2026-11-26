@@ -22,6 +22,7 @@ local getMailStats
 local handleCasinoRequest
 local getCasinoStats
 local serverWifi
+local previousReceiveError
 local senderRoutes = {}
 
 local function logValue(value)
@@ -32,6 +33,19 @@ end
 local function logEvent(event, details)
     local timestamp = os.date("!%Y-%m-%d %H:%M:%S", math.floor(os.epoch("utc") / 1000))
     print("[" .. timestamp .. " UTC] " .. event .. (details and " | " .. details or ""))
+end
+
+local function validWanAddress(address)
+    if type(address) ~= "string" then return false end
+    local first, second, third, fourth = address:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not first then return false end
+    for _, octet in ipairs({ first, second, third, fourth }) do
+        local value = tonumber(octet)
+        if #octet > 3 or not value or value > 255 or tostring(value) ~= octet then
+            return false
+        end
+    end
+    return true
 end
 
 local function networkSend(recipient, message, protocol)
@@ -46,26 +60,43 @@ local function networkSend(recipient, message, protocol)
     end
     message.riftService = protocol
     message.riftSession = route.session
-    local sent, sendError
-    if route.wan then
-        sent, sendError = serverWifi.sendWAN(route.wan, route.lan, message)
-    else
-        sent, sendError = serverWifi.send(route.lan, message)
-    end
+    local sent, sendError = serverWifi.sendWAN(route.sourceWan, route.lan, message)
     local details = logValue(protocol) .. " " .. logValue(message.type)
         .. " to " .. logValue(route.address)
     if sent then
         logEvent("REPLY SENT", details)
     else
-        logEvent("REPLY FAILED", details .. " | " .. logValue(tostring(sendError)))
+        local failure = sendError
+        if failure == nil then
+            failure = route.wan
+                and "WAN route rejected by Wi-Fi (no reason provided)"
+                or "LAN route rejected by Wi-Fi (no reason provided)"
+        end
+        logEvent("REPLY FAILED", details .. " | " .. logValue(tostring(failure)))
     end
     return sent, sendError
 end
 
 local function networkReceive(timeout)
     if not serverWifi then return nil end
-    local packet = serverWifi.receive(timeout)
-    if packet == nil then return nil end
+    local packet, receiveError = serverWifi.receive(timeout)
+    if packet == nil then
+        if receiveError ~= nil then
+            local currentError = tostring(receiveError)
+            if currentError ~= previousReceiveError then
+                logEvent("RECEIVE FAILED", logValue(currentError))
+            end
+            previousReceiveError = currentError
+        elseif previousReceiveError then
+            logEvent("RECEIVE RECOVERED")
+            previousReceiveError = nil
+        end
+        return nil
+    end
+    if previousReceiveError then
+        logEvent("RECEIVE RECOVERED")
+        previousReceiveError = nil
+    end
     if type(packet) ~= "table" or type(packet.message) ~= "table" then
         logEvent("PACKET IGNORED", "Invalid packet or message")
         return nil
@@ -87,10 +118,16 @@ local function networkReceive(timeout)
         return nil
     end
     local wan = packet.fromWan
-    if type(wan) ~= "string" or wan == "" or wan == serverWifi.getWanIP() then wan = nil end
+    if not validWanAddress(wan) then
+        logEvent("PACKET IGNORED", "Invalid sender WAN address")
+        return nil
+    end
+    if wan == serverWifi.getWanIP() then wan = nil end
     local address = wan and (wan .. "/" .. lan) or lan
     local senderId = address .. "/" .. session
-    senderRoutes[senderId] = { wan = wan, lan = lan, address = address, session = session }
+    senderRoutes[senderId] = {
+        wan = wan, sourceWan = packet.fromWan, lan = lan, address = address, session = session,
+    }
     logEvent("REQUEST", logValue(service) .. " " .. logValue(packet.message.type)
         .. " from " .. logValue(address))
     return senderId, packet.message, service
@@ -105,18 +142,19 @@ local function setupServerWifi()
     local router = peripheral and peripheral.find and peripheral.find("wifi_router")
     local ssid, password = "Rift", ""
     local configPath = "/rift/network.json"
-    if fs.exists(configPath) and not fs.isDir(configPath) then
-        local file = fs.open(configPath, "r")
-        if file then
-            local contents = file.readAll()
-            file.close()
-            local parsed, saved = pcall(textutils.unserialize, contents)
-            if parsed and type(saved) == "table" then
-                if type(saved.ssid) == "string" and saved.ssid ~= "" then ssid = saved.ssid end
-                if type(saved.password) == "string" then password = saved.password end
-                logEvent("WIFI", "Grabed Saved Network Configuration")
-            end
+    if fs.exists(configPath) then
+        if fs.isDir(configPath) then return false, "Wi-Fi settings path is a directory." end
+        local file, openError = fs.open(configPath, "r")
+        if not file then return false, "Could not read Wi-Fi settings: " .. tostring(openError) end
+        local contents = file.readAll()
+        file.close()
+        local parsed, saved = pcall(textutils.unserialize, contents)
+        if not parsed or type(saved) ~= "table" then
+            return false, "Wi-Fi settings are not valid JSON."
         end
+        if type(saved.ssid) == "string" and saved.ssid ~= "" then ssid = saved.ssid end
+        if type(saved.password) == "string" then password = saved.password end
+        logEvent("WIFI", "Loaded saved network configuration")
     end
     if router then
         if type(wifi.configureWifi) == "function" then
@@ -129,8 +167,13 @@ local function setupServerWifi()
         end
     end
     logEvent("WIFI", "Connecting to " .. logValue(ssid))
-    local connected, connectError = wifi.connect(ssid, password)
-    if not connected then return false, connectError or "Could not connect to the Rift Wi-Fi network." end
+    local connected, connectWarning = wifi.connect(ssid, password)
+    if not connected then
+        return false, connectWarning or "Could not connect to the Rift Wi-Fi network."
+    end
+    if connectWarning then
+        logEvent("WIFI WARNING", logValue(tostring(connectWarning)))
+    end
     if type(wifi.registerDomain) ~= "function" then
         return false, "The wifi module cannot register a server domain."
     end
@@ -143,6 +186,9 @@ local function setupServerWifi()
     if not registered or registerResult == false then
         return false, "Could not register " .. SERVER_DOMAIN .. ": "
             .. tostring(registerResult == false and registerError or registerResult)
+    end
+    if registerError then
+        logEvent("WIFI WARNING", logValue(tostring(registerError)))
     end
     serverWifi = wifi
     logEvent("WIFI", "Domain registered")

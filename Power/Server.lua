@@ -43,6 +43,23 @@ if fs.exists(CONFIG_PATH) then
         end
     end
 end
+config.wifiDomain = type(config.wifiDomain) == "string" and config.wifiDomain or "zerofusion.local"
+local wifiOk, wifiModule = pcall(require, "wifi")
+local hasWifi = wifiOk and type(wifiModule) == "table"
+if hasWifi and (type(config.wifiSSID) ~= "string" or config.wifiSSID == "") then
+    print("Enter the Wi-Fi router SSID:")
+    write("SSID: ")
+    config.wifiSSID = read()
+    if config.wifiSSID == "" then
+        error("Wi-Fi router SSID cannot be empty.")
+    end
+end
+if hasWifi and type(config.wifiPassword) ~= "string" then
+    print("Enter the Wi-Fi router password (leave empty for an open network):")
+    write("Password: ")
+    config.wifiPassword = read("*")
+end
+
 local function peripheralTypes(name)
     local values = {peripheral.getType(name)}
     local result = {}
@@ -189,10 +206,12 @@ else
 end
 
 local modemName
-if reassign or not modemDefault then
-    modemName = choosePeripheral("Rednet modem", modems, modemDefault)
-else
-    modemName = modemDefault
+if #modems > 0 then
+    if reassign or not modemDefault then
+        modemName = choosePeripheral("Rednet modem", modems, modemDefault)
+    else
+        modemName = modemDefault
+    end
 end
 
 if not config.discordWebhookURL then
@@ -215,9 +234,61 @@ if not configFile then error("Could not save peripheral configuration.") end
 configFile.write(textutils.serialize(config))
 configFile.close()
 
-local rednetModem = peripheral.wrap(modemName)
-if not rednetModem then error("Could not open the selected modem: " .. modemName) end
-rednet.open(modemName)
+local rednetModem
+if modemName then
+    rednetModem = peripheral.wrap(modemName)
+    if not rednetModem then error("Could not open the selected modem: " .. modemName) end
+    rednet.open(modemName)
+end
+
+local wifi
+local wifiAvailable = false
+do
+    if hasWifi then
+        wifi = wifiModule
+        local router = peripheral.find("wifi_router")
+        if router and type(wifi.configureWifi) == "function" then
+            local configured, configureError = wifi.configureWifi(
+                config.wifiSSID,
+                config.wifiPassword
+            )
+            if configured == false then
+                print("Could not configure Wi-Fi router: "
+                    .. tostring(configureError or "unknown error"))
+            end
+        end
+
+        local connected, connectError
+        if type(wifi.connect) == "function" then
+            connected, connectError = wifi.connect(
+                config.wifiSSID,
+                config.wifiPassword
+            )
+        end
+        if connected then
+            if connectError then print("Wi-Fi warning: " .. tostring(connectError)) end
+            if type(wifi.registerDomain) == "function" then
+                local registered, registerResult, registerError =
+                    pcall(wifi.registerDomain, config.wifiDomain)
+                if registered and registerResult ~= false then
+                    wifiAvailable = true
+                    print("Wi-Fi domain registered: " .. config.wifiDomain)
+                    if registerError then print("Wi-Fi warning: " .. tostring(registerError)) end
+                else
+                    print("Could not register Wi-Fi domain: "
+                        .. tostring(registerResult == false and registerError or registerResult))
+                end
+            else
+                print("The Wi-Fi module cannot register domains.")
+            end
+        else
+            print("Could not connect to Wi-Fi network: "
+                .. tostring(connectError or "wifi module unavailable"))
+        end
+    else
+        print("Wi-Fi module unavailable: " .. tostring(wifiModule))
+    end
+end
 
 local discord = require("DiscordHook")
 local success, discordHook = discord.createWebhook(
@@ -230,7 +301,7 @@ local deuteriumTank = peripheral.wrap(deuteriumTankName)
 local tritiumTank = peripheral.wrap(tritiumTankName)
 local energyStorage = peripheral.wrap(energyStorageName)
 local networkEnergyStorage = peripheral.wrap(networkEnergyStorageName)
-print("Rednet modem: " .. modemName)
+print("Rednet modem: " .. tostring(modemName or "none"))
 print("Deuterium: " .. deuteriumTankName .. " | Tritium: " .. tritiumTankName)
 print("Energy storage: " .. energyStorageName
     .. " | Network storage: " .. networkEnergyStorageName)
@@ -347,13 +418,40 @@ local function buildTelemetry()
 end
 
 local function forceSendRednet()
-    rednet.broadcast(buildTelemetry(), REDNET_PROTOCOL)
+    if rednetModem then
+        rednet.broadcast(buildTelemetry(), REDNET_PROTOCOL)
+    end
+end
+
+local function serveWifiTelemetry()
+    if not wifiAvailable then return end
+    local previousError
+    while true do
+        local packet, receiveError = wifi.receive(2)
+        if receiveError then
+            if receiveError ~= previousError then
+                print("Wi-Fi receive failed: " .. tostring(receiveError))
+            end
+            previousError = receiveError
+            sleep(1)
+        else
+            previousError = nil
+            if type(packet) == "table" and type(packet.message) == "table"
+                and packet.message.protocol == REDNET_PROTOCOL
+                and packet.message.type == "telemetry"
+                and type(packet.fromWan) == "string" and packet.fromWan ~= ""
+                and type(packet.fromLan) == "string" and packet.fromLan ~= "" then
+                local sent, sendError = wifi.sendWAN(packet.fromWan, packet.fromLan, buildTelemetry())
+                if not sent then print("Wi-Fi telemetry failed: " .. tostring(sendError)) end
+            end
+        end
+    end
 end
 
 print("Loading Visual And Background Processes")
 local function rednetControl()
     while true do
-        rednet.broadcast(buildTelemetry(), REDNET_PROTOCOL)
+        forceSendRednet()
         sleep(0.5)
     end
 end
@@ -518,4 +616,9 @@ local function alertLoop()
 end
 
 print("Loaded, Launching")
-parallel.waitForAll(energyLoad, findEnergy, rednetControl, alert, alertLoop)
+parallel.waitForAll(energyLoad, findEnergy, rednetControl, serveWifiTelemetry, alert, alertLoop, function()
+    if wifi and modemName and peripheral.find("wifi_router") then
+        wifi.run()
+        error("Wi-Fi router bridge stopped.")
+    end
+end)

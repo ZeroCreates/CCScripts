@@ -9,7 +9,8 @@ Do not rely on these development scripts for normal use unless you are specifica
 
 ## Wi-Fi
 
-The Wi-Fi Router mod supplies the `wifi` module described in [Context.md](./Context.md).
+The Wi-Fi Router mod supplies the `wifi` module described in its
+[API reference](https://github.com/Zero-Creates-Devlopment/CC-Tweaked-Wifi/blob/1.21.1-main/wiki/API-Reference.md).
 Launcher programs can access that same module as the global `wifi`, including its
 connection, discovery, send, and receive functions. It is absent when the mod is
 not installed. Connections made or changed by a program are shared with the launcher.
@@ -20,8 +21,10 @@ Rift apps and the combined server use native Wi-Fi packets. Their request tables
 include `riftService` and the launcher's `rift.networkSession`; replies include both
 fields. The session identifier prevents accidental reuse of a previous launcher's
 account session after an address is reassigned; it is not an authentication secret.
+Replies use targeted `sendWAN`, which has no thread token; requests therefore receive
+without a thread filter. The session identifier is not confidential.
 Update the launcher, apps, and server together: this protocol is not compatible with
-the earlier Rift Wi-Fi envelope or rednet protocol. Wi-Fi LAN traffic is not encrypted.
+the earlier Rift Wi-Fi envelope or rednet protocol. Open wireless LAN traffic is readable.
 
 The combined server prints timestamped UTC status logs to its terminal for startup,
 service readiness, requests, replies, rejected packets, state saves, cleanup, and

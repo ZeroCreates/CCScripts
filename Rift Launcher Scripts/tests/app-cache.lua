@@ -88,6 +88,9 @@ assert(bob.login("bob", "password") and alice.sessionUser() == "bob")
 assert(env.riftModules.accountRevision == revision + 1)
 assert(bob.logout() and alice.sessionUser() == nil)
 assert(env.riftModules.accountRevision == revision + 2)
+env.riftWifiState.api.receive = function() return nil, "router offline" end
+local loggedIn, loginError = alice.login("alice", "password")
+assert(not loggedIn and loginError == "router offline", "Wi-Fi receive errors must reach the caller")
 
 local function requestHarness(path, nextFunction)
     local source = readSource(root .. "apps/" .. path)

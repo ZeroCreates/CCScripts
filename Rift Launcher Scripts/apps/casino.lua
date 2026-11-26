@@ -142,7 +142,8 @@ local function serverRequest(message)
         if not sent then return nil, sendError or "Could not send to Rift Casino." end
         local deadline = os.clock() + TIMEOUT
         while os.clock() < deadline do
-            local packet = wifi.receive(deadline - os.clock())
+            local packet, receiveError = wifi.receive(deadline - os.clock())
+            if receiveError then return nil, receiveError end
             if not packet then break end
             local response = type(packet) == "table" and packet.message
             if type(response) == "table" and response.riftService == CASINO_PROTOCOL
