@@ -11,6 +11,8 @@ Do not rely on these development scripts for normal use unless you are specifica
 
 The Wi-Fi Router mod supplies the `wifi` module described in its
 [API reference](https://github.com/Zero-Creates-Devlopment/CC-Tweaked-Wifi/blob/1.21.1-main/wiki/API-Reference.md).
+Download the mod from [Modrinth](https://modrinth.com/mod/cc-t-wifi) or
+[CurseForge](https://www.curseforge.com/minecraft/mc-mods/cc-t-wifi).
 Launcher programs can access that same module as the global `wifi`, including its
 connection, discovery, send, and receive functions. It is absent when the mod is
 not installed. Connections made or changed by a program are shared with the launcher.
