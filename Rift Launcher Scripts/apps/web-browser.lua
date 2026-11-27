@@ -264,8 +264,122 @@ local function parseForm(rawAttributes, content)
     return form
 end
 
+local function cssColor(value)
+    local names = {
+        white = "white", orange = "orange", magenta = "magenta", lightblue = "lightBlue",
+        yellow = "yellow", lime = "lime", pink = "pink", gray = "gray", grey = "gray",
+        lightgray = "lightGray", lightgrey = "lightGray", cyan = "cyan", purple = "purple",
+        blue = "blue", brown = "brown", green = "green", red = "red", black = "black",
+    }
+    value = value:lower():gsub("%s+", "")
+    if names[value] then return colors[names[value]] end
+    local hex = value:match("^#(%x%x%x)$")
+    if hex then
+        hex = hex:sub(1, 1):rep(2) .. hex:sub(2, 2):rep(2) .. hex:sub(3, 3):rep(2)
+    else
+        hex = value:match("^#(%x%x%x%x%x%x)$")
+    end
+    if not hex then return nil end
+    local red, green, blue = tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16),
+        tonumber(hex:sub(5, 6), 16)
+    local palette = {
+        { "white", 240, 240, 240 }, { "orange", 242, 178, 51 }, { "magenta", 229, 127, 216 },
+        { "lightBlue", 153, 178, 242 }, { "yellow", 222, 222, 108 }, { "lime", 127, 204, 25 },
+        { "pink", 242, 178, 204 }, { "gray", 76, 76, 76 }, { "lightGray", 153, 153, 153 },
+        { "cyan", 76, 153, 178 }, { "purple", 178, 102, 229 }, { "blue", 51, 102, 204 },
+        { "brown", 127, 102, 76 }, { "green", 87, 166, 78 }, { "red", 204, 76, 76 },
+        { "black", 17, 17, 17 },
+    }
+    local closest, distance
+    for _, entry in ipairs(palette) do
+        if colors[entry[1]] then
+            local difference = (red - entry[2]) ^ 2 + (green - entry[3]) ^ 2 + (blue - entry[4]) ^ 2
+            if not distance or difference < distance then
+                closest, distance = colors[entry[1]], difference
+            end
+        end
+    end
+    return closest
+end
+
+local function cssDeclarations(text)
+    local declarations = {}
+    for part in text:gmatch("[^;]+") do
+        local name, value = part:match("^%s*([%w-]+)%s*:%s*(.-)%s*$")
+        if name then
+            name, value = name:lower(), value:lower()
+            local property, parsed
+            if name == "color" or name == "background-color" then
+                property = name == "color" and "foreground" or "background"
+                parsed = cssColor(value)
+            elseif name == "text-align" and (value == "left" or value == "center" or value == "right") then
+                property, parsed = "align", value
+            elseif name == "font-weight" and (value == "normal" or value == "bold"
+                or value:match("^[1-9]00$")) then
+                property, parsed = "bold", value == "bold" or (tonumber(value) or 0) >= 600
+            elseif name == "font-style" and (value == "normal" or value == "italic" or value == "oblique") then
+                property, parsed = "italic", value ~= "normal"
+            elseif name == "text-decoration" and (value == "none" or value == "underline") then
+                property, parsed = "underline", value == "underline"
+            end
+            if property and parsed ~= nil then declarations[property] = parsed end
+        end
+    end
+    return declarations
+end
+
+local function cssRules(body)
+    local rules = {}
+    for source in body:gmatch("<[Ss][Tt][Yy][Ll][Ee][^>]*>(.-)</[Ss][Tt][Yy][Ll][Ee]%s*>") do
+        local sheet = source:gsub("/%*.-%*/", "")
+        for selectors, declarations in sheet:gmatch("([^{}]+){([^{}]*)}") do
+            local properties = cssDeclarations(declarations)
+            for rawSelector in selectors:gmatch("[^,]+") do
+                local selector = rawSelector:match("^%s*(.-)%s*$")
+                local kind, name = selector:match("^([.#])([%w_-]+)$")
+                if kind then
+                    rules[#rules + 1] = {
+                        kind = kind, name = name, specificity = kind == "#" and 100 or 10,
+                        properties = properties,
+                    }
+                elseif selector == "*" or selector:match("^[%a][%w-]*$") then
+                    rules[#rules + 1] = {
+                        kind = "tag", name = selector:lower(), specificity = selector == "*" and 0 or 1,
+                        properties = properties,
+                    }
+                end
+            end
+        end
+    end
+    return rules
+end
+
+local function elementStyle(parent, tag, attrs, rules)
+    local result, weights, changed = {}, {}, false
+    for key, value in pairs(parent or {}) do result[key] = value end
+    local function apply(properties, specificity)
+        for key, value in pairs(properties) do
+            if not weights[key] or specificity >= weights[key] then
+                result[key], weights[key], changed = value, specificity, true
+            end
+        end
+    end
+    for _, rule in ipairs(rules) do
+        local matches = rule.kind == "tag" and (rule.name == "*" or rule.name == tag)
+            or rule.kind == "#" and attrs.id == rule.name
+        if rule.kind == "." and type(attrs.class) == "string" then
+            for class in attrs.class:gmatch("%S+") do
+                if class == rule.name then matches = true; break end
+            end
+        end
+        if matches then apply(rule.properties, rule.specificity) end
+    end
+    if type(attrs.style) == "string" then apply(cssDeclarations(attrs.style), 1000) end
+    return changed and result or parent
+end
+
 local function renderBody(body, contentType)
-    local links, forms, title = {}, {}, nil
+    local links, forms, title, styles = {}, {}, nil, {}
     body = body:gsub("[%c]", function(char)
         return (char == "\n" or char == "\r") and char or " "
     end)
@@ -276,13 +390,16 @@ local function renderBody(body, contentType)
             if title == "" then title = nil end
         end
         body = body:gsub("<!%-%-.-%-%->", "")
-        body = body:gsub("<[Hh][Ee][Aa][Dd][^>]*>.-</[Hh][Ee][Aa][Dd]%s*>", "")
         body = body:gsub("<[Ss][Cc][Rr][Ii][Pp][Tt][^>]*>.-</[Ss][Cc][Rr][Ii][Pp][Tt]%s*>", "")
+        local rules = cssRules(body)
+        body = body:gsub("<[Hh][Ee][Aa][Dd][^>]*>.-</[Hh][Ee][Aa][Dd]%s*>", "")
         body = body:gsub("<[Ss][Tt][Yy][Ll][Ee][^>]*>.-</[Ss][Tt][Yy][Ll][Ee]%s*>", "")
         body = body:gsub("<[Ff][Oo][Rr][Mm]%s*([^>]*)>(.-)</[Ff][Oo][Rr][Mm]%s*>", function(attrs, content)
             local form = parseForm(attrs, content)
             forms[#forms + 1] = form
-            if not rich or form.error then return content .. "<p>[form " .. #forms .. "]</p>" end
+            if not rich or form.error then
+                return "<form " .. attrs .. ">" .. content .. "</form><p>[form " .. #forms .. "]</p>"
+            end
             local rebuilt, cursor = {}, 1
             for _, span in ipairs(form.spans) do
                 rebuilt[#rebuilt + 1] = content:sub(cursor, span.first - 1)
@@ -290,35 +407,66 @@ local function renderBody(body, contentType)
                 cursor = span.last + 1
             end
             rebuilt[#rebuilt + 1] = content:sub(cursor)
-            return table.concat(rebuilt)
+            return "<form " .. attrs .. ">" .. table.concat(rebuilt) .. "</form>"
         end)
-        body = body:gsub("<[Aa]%s+([^>]-)>(.-)</[Aa]%s*>", function(attributes, label)
-            local href = attributes:match('[Hh][Rr][Ee][Ff]%s*=%s*"([^"]*)"')
-                or attributes:match("[Hh][Rr][Ee][Ff]%s*=%s*'([^']*)'")
-            label = label:gsub("<[^>]*>", "")
-            if not href or href == "" then return label end
+        body = body:gsub("<[Aa]%s+([^>]-)>(.-)</[Aa]%s*>", function(raw, label)
+            local href = raw:match('[Hh][Rr][Ee][Ff]%s*=%s*"([^"]*)"')
+                or raw:match("[Hh][Rr][Ee][Ff]%s*=%s*'([^']*)'")
+            local anchor = "<a " .. raw .. ">" .. label .. "</a>"
+            if not href or href == "" then return anchor end
             links[#links + 1] = decodeEntities(href)
-            if rich then return "\1" .. #links .. "\2" .. label .. "\3" end
-            return label .. " [" .. #links .. "]"
+            if rich then return "\1" .. #links .. "\2" .. anchor .. "\3" end
+            return anchor .. " [" .. #links .. "]"
         end)
         body = body:gsub("%s+", " ")
-        local lists, cells = {}, 0
+        local lists, cells, stack, currentStyle, currentMark = {}, 0, {}, nil, nil
+        local function styleMarker(style)
+            if not style then return "\7" .. "0\2" end
+            styles[#styles + 1] = style
+            return "\7" .. #styles .. "\2"
+        end
+        local void = { br = true, hr = true, input = true, img = true, meta = true, link = true }
         body = body:gsub("<(/?)([%a][%w]*)([^>]*)>", function(closing, tag, raw)
             tag = tag:lower()
             local ending = closing == "/"
-            if tag == "br" then return "\n" end
-            if tag == "hr" then return "\n" .. string.rep("-", 20) .. "\n" end
-            if tag == "p" then return ending and "\n\n" or "" end
-            if tag == "div" then return ending and "\n" or "" end
-            if tag == "b" or tag == "strong" or tag == "em" or tag == "i" then
-                if not rich then return "" end
-                return ending and "\5" or "\4b"
+            local before, after, markBefore, markAfter = "", "", "", ""
+            if ending then
+                for index = #stack, 1, -1 do
+                    if stack[index].tag == tag then
+                        local previous = stack[index].parent
+                        local previousMark = stack[index].mark
+                        for remove = #stack, index, -1 do stack[remove] = nil end
+                        if previous ~= currentStyle then after = styleMarker(previous) end
+                        if previousMark ~= currentMark then
+                            markAfter = previousMark and ("\4" .. previousMark) or "\5"
+                        end
+                        currentStyle = previous
+                        currentMark = previousMark
+                        break
+                    end
+                end
+            elseif not void[tag] and not raw:match("/%s*$") then
+                local style = elementStyle(currentStyle, tag, attributes(raw) or {}, rules)
+                stack[#stack + 1] = { tag = tag, parent = currentStyle, mark = currentMark }
+                if style ~= currentStyle then before = styleMarker(style) end
+                currentStyle = style
+                local mark = (tag == "b" or tag == "strong") and "b"
+                    or (tag == "em" or tag == "i") and "i"
+                    or tag == "u" and "u"
+                    or tag:match("^h[1-6]$") and "h"
+                if rich and mark and mark ~= currentMark then
+                    markBefore, currentMark = "\4" .. mark, mark
+                end
             end
-            if tag:match("^h[1-6]$") then
-                if rich then return ending and "\5\n" or "\n\4h" end
-                return ending and " ==\n" or "\n== "
-            end
-            if tag == "ul" or tag == "ol" then
+            local output = ""
+            if tag == "br" then output = "\n"
+            elseif tag == "hr" then output = "\n" .. string.rep("-", 20) .. "\n"
+            elseif tag == "p" then output = ending and "\n\n" or ""
+            elseif tag == "div" then output = ending and "\n" or ""
+            elseif tag:match("^h[1-6]$") then
+                if rich then output = "\n"
+                else output = ending and " ==\n" or "\n== " end
+            elseif tag == "ul" or tag == "ol" then
                 if ending then
                     table.remove(lists)
                 else
@@ -326,33 +474,32 @@ local function renderBody(body, contentType)
                     local start = type(attrs.start) == "string" and tonumber(attrs.start) or 1
                     lists[#lists + 1] = { ordered = tag == "ol", next = start or 1 }
                 end
-                return "\n"
-            end
-            if tag == "li" then
-                if ending then return "" end
-                local list = lists[#lists]
-                local prefix = "- "
-                if list and list.ordered then
-                    prefix = tostring(list.next) .. ". "
-                    list.next = list.next + 1
+                output = "\n"
+            elseif tag == "li" then
+                if not ending then
+                    local list = lists[#lists]
+                    local prefix = "- "
+                    if list and list.ordered then
+                        prefix = tostring(list.next) .. ". "
+                        list.next = list.next + 1
+                    end
+                    output = "\n" .. string.rep("  ", math.max(0, #lists - 1)) .. prefix
                 end
-                return "\n" .. string.rep("  ", math.max(0, #lists - 1)) .. prefix
-            end
-            if tag == "tr" then
+            elseif tag == "tr" then
                 if not ending then cells = 0 end
-                return ending and "" or "\n"
+                output = ending and "" or "\n"
+            elseif tag == "td" or tag == "th" then
+                if not ending then
+                    cells = cells + 1
+                    output = cells > 1 and " | " or ""
+                end
+            elseif tag == "table" then output = "\n"
             end
-            if tag == "td" or tag == "th" then
-                if ending then return "" end
-                cells = cells + 1
-                return cells > 1 and " | " or ""
-            end
-            if tag == "table" then return "\n" end
-            return ""
+            return before .. markBefore .. output .. after .. markAfter
         end)
         body = decodeEntities(body:gsub("<[^>]*>", "")):gsub(" +\n", "\n"):gsub("\n\n\n+", "\n\n")
     end
-    return body:gsub("\r\n", "\n"):gsub("\r", "\n"), links, forms, title
+    return body:gsub("\r\n", "\n"):gsub("\r", "\n"), links, forms, title, styles
 end
 
 local TEXT_WIDTH = 14
@@ -379,9 +526,9 @@ local function widgetText(widget)
     return value .. string.rep(" ", TEXT_WIDTH - #value)
 end
 
-local function layout(text, forms, width)
+local function layout(text, forms, width, styles)
     local cells = {}
-    local link, mark
+    local link, mark, style
     local position = 1
     while position <= #text do
         local char = text:sub(position, position)
@@ -402,12 +549,15 @@ local function layout(text, forms, width)
                 widget.form = form
                 local rendered = widgetText(widget)
                 for index = 1, #rendered do
-                    cells[#cells + 1] = { ch = rendered:sub(index, index), widget = widget }
+                    cells[#cells + 1] = { ch = rendered:sub(index, index), widget = widget, style = style }
                 end
             end
             position = stop
+        elseif char == "\7" then
+            local number, stop = text:match("^(%d+)\2()", position + 1)
+            style, position = styles[tonumber(number)], stop
         else
-            cells[#cells + 1] = { ch = char, link = link, mark = mark }
+            cells[#cells + 1] = { ch = char, link = link, mark = mark, style = style }
             position = position + 1
         end
     end
@@ -436,10 +586,23 @@ local function layout(text, forms, width)
         end
     end
     lines[#lines + 1] = line
+    for _, rendered in ipairs(lines) do
+        local alignment
+        for _, cell in ipairs(rendered) do
+            if cell.ch ~= " " then
+                alignment = cell.style and cell.style.align
+                break
+            end
+        end
+        local padding = width - #rendered
+        if alignment == "center" then padding = math.floor(padding / 2)
+        elseif alignment ~= "right" then padding = 0 end
+        for _ = 1, padding do table.insert(rendered, 1, { ch = " " }) end
+    end
     return lines
 end
 
-local current, body, links, forms, status, pageTitle
+local current, body, links, forms, status, pageTitle, pageStyles
 local history, forwardHistory = {}, {}
 local offset = 1
 local message = "Click the address bar or type a Wi-Fi address, such as site.local/page."
@@ -612,7 +775,7 @@ local function openPage(address, addHistory, postBody)
         offset = 1
         return
     end
-    body, links, forms, pageTitle = renderBody(response.body, contentType)
+    body, links, forms, pageTitle, pageStyles = renderBody(response.body, contentType)
     offset = 1
     if response.ok then message = nil else message = "HTTP " .. tostring(response.status) end
 end
@@ -947,15 +1110,32 @@ local function writeCells(line, first, width)
                 foreground = colors.lightBlue
             elseif cell.mark == "h" then
                 foreground = colors.yellow
-            elseif cell.mark == "b" then
+            elseif cell.mark == "b" or cell.mark == "i" then
                 foreground = colors.orange
+            elseif cell.mark == "u" then
+                foreground = colors.yellow
+            end
+            if not cell.widget and cell.style then
+                local style = cell.style
+                if not cell.link and ((cell.mark == "b" and style.bold == false)
+                    or (cell.mark == "i" and style.italic == false)
+                    or (cell.mark == "u" and style.underline == false)) then
+                    foreground = colors.white
+                end
+                foreground = style.foreground
+                    or (style.underline and colors.yellow)
+                    or (style.italic and colors.lightBlue)
+                    or (style.bold and colors.orange)
+                    or foreground
+                background = style.background or background
             end
         end
         local text = { cell.ch }
         local stop = column + 1
         while stop <= width and line[first + stop - 1] do
             local nextCell = line[first + stop - 1]
-            if nextCell.widget ~= cell.widget or nextCell.link ~= cell.link or nextCell.mark ~= cell.mark then break end
+            if nextCell.widget ~= cell.widget or nextCell.link ~= cell.link or nextCell.mark ~= cell.mark
+                or nextCell.style ~= cell.style then break end
             text[#text + 1] = nextCell.ch
             stop = stop + 1
         end
@@ -971,7 +1151,7 @@ while true do
     local width, height = term.getSize()
     local pageHeight = math.max(1, height - 4)
     local contentWidth = math.max(1, rich and width - 1 or width)
-    local lines = layout(body or "", forms or {}, contentWidth)
+    local lines = layout(body or "", forms or {}, contentWidth, pageStyles or {})
     local maxOffset = math.max(1, #lines - pageHeight + 1)
     offset = math.max(1, math.min(offset, maxOffset))
     term.setBackgroundColor(colors.black)

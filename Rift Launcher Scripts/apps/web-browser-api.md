@@ -54,15 +54,56 @@ negotiation or HTML.
 ## HTML subset
 
 Send `Content-Type: text/html` to enable HTML parsing. The browser supports
-`title`, `h1`-`h6`, `p`, `div`, `br`, `hr`, `b`, `strong`, `em`, `i`, links,
+`title`, `h1`-`h6`, `p`, `div`, `br`, `hr`, `b`, `strong`, `em`, `i`, `u`, links,
 `ul`/`ol`/`li`, and simple `table`/`tr`/`th`/`td` markup. Links require a
 quoted `href`, for example `<a href="/news">News</a>`. The browser supports
 `amp`, `lt`, `gt`, `quot`, `apos`, `nbsp`, and decimal or hexadecimal numeric
 entities.
 
 This is a simple terminal-oriented parser, not a full HTML engine. Scripts,
-styles, images, CSS layout, and JavaScript are not supported; page content is
-not executed. Keep markup simple and provide closing tags.
+images, CSS layout, and JavaScript are not supported; page content is not
+executed. Keep markup simple and provide closing tags.
+
+## Styling
+
+The browser supports a small CSS subset in `<style>` blocks and `style`
+attributes. Rules may use a tag name, `.class`, `#id`, or `*`; comma-separated
+selectors are allowed. Class and ID names are case-sensitive. Compound and
+descendant selectors, external stylesheets, `!important`, and other CSS
+features are not supported. ID rules override classes, classes override tags,
+and inline declarations override stylesheet rules. Later rules of equal
+specificity win. Styles propagate to nested content in this renderer.
+
+| Property | Supported values |
+| --- | --- |
+| `color`, `background-color` | ComputerCraft color names such as `red`, `lightBlue`, `gray`, and `cyan`, or `#rgb` and `#rrggbb`. Hex colors use the nearest standard terminal palette color. |
+| `text-align` | `left`, `center`, `right` |
+| `font-weight` | `normal`, `bold`, or `100`-`900`; 600 and above are bold. |
+| `font-style` | `normal`, `italic`, `oblique` |
+| `text-decoration` | `none`, `underline` |
+
+Unsupported properties and values are ignored. Background colors cover text
+cells, not the entire block. Alignment applies to each wrapped line based on
+its first non-space character; use it on a block element such as `p` or `div`.
+Controls retain their browser-defined colors. On monochrome terminals, colors
+and emphasis colors are ignored, but alignment still applies.
+
+ComputerCraft terminals cannot render bold, italic, or underline fonts. Without
+an explicit text color, the browser indicates bold in orange, italic in light
+blue, and underline in yellow; underline takes precedence over italic, then
+bold. An explicit or inherited text color takes precedence over these
+indicators. The `u` tag uses the underline indicator; existing `b`, `strong`,
+`em`, and `i` tags use orange. Existing heading and link colors remain in use
+when no CSS color or emphasis indicator overrides them.
+
+```html
+<style>
+  .notice { color: yellow; background-color: blue; }
+  #title { text-align: center; font-weight: bold; }
+</style>
+<h1 id="title">Welcome</h1>
+<p class="notice">Read the <span style="color: white">latest news</span>.</p>
+```
 
 ## Forms
 

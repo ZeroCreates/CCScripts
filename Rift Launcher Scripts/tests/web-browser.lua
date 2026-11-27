@@ -299,11 +299,12 @@ for _, text in ipairs({
     assert(displayed:find(text, 1, true), "Markup output is missing " .. text)
 end
 assert(not displayed:find("Hidden comment", 1, true))
-local screen, cursorX, cursorY
+local screen, foregrounds, backgrounds, cursorX, cursorY
+local foreground, background
 local function clearScreen()
-    screen = {}
+    screen, foregrounds, backgrounds = {}, {}, {}
     for row = 1, 19 do
-        screen[row] = {}
+        screen[row], foregrounds[row], backgrounds[row] = {}, {}, {}
         for column = 1, 51 do screen[row][column] = " " end
     end
 end
@@ -314,15 +315,18 @@ local function find(text)
         if column then return column, row end
     end
 end
-local noop = function() end
 local richTerm = {
     isColor = function() return true end, getSize = function() return 51, 19 end,
-    setBackgroundColor = noop, setTextColor = noop, clear = clearScreen,
+    setBackgroundColor = function(color) background = color end,
+    setTextColor = function(color) foreground = color end, clear = clearScreen,
     clearLine = function() for column = 1, 51 do screen[cursorY][column] = " " end end,
     setCursorPos = function(x, y) cursorX, cursorY = x, y end,
     write = function(text)
         for index = 1, #text do
-            if screen[cursorY] and cursorX >= 1 and cursorX <= 51 then screen[cursorY][cursorX] = text:sub(index, index) end
+            if screen[cursorY] and cursorX >= 1 and cursorX <= 51 then
+                screen[cursorY][cursorX] = text:sub(index, index)
+                foregrounds[cursorY][cursorX], backgrounds[cursorY][cursorX] = foreground, background
+            end
             cursorX = cursorX + 1
         end
     end,
@@ -439,5 +443,93 @@ requestsMade = runRich({
     return html(string.rep("Line 1 <br>", 40) .. "Last line")
 end)
 assert(#requestsMade == 1)
+
+requestsMade = runRich({
+    key("s"), typed("site.local/styled"),
+    { kind = "event", fn = function()
+        local x, y = find("ABC Link")
+        assert(x == 22, "Centered text must be positioned within the content width")
+        assert(foregrounds[y][x] == 6 and foregrounds[y][x + 1] == 9
+            and foregrounds[y][x + 2] == 6, "Styles must cascade, inherit, and restore after nested elements")
+        assert(backgrounds[y][x] == 3 and backgrounds[y][x + 1] == 3)
+        assert(foregrounds[y][x + 4] == 1, "Link CSS must override its inherited text color")
+        local boldX, boldY = find("Bold")
+        assert(boldX == 47 and foregrounds[boldY][boldX] == 8,
+            "Right alignment and bold fallback must be applied")
+        local italicX, italicY = find("Italic")
+        local underlineX, underlineY = find("Under")
+        assert(foregrounds[italicY][italicX] == 7 and foregrounds[underlineY][underlineX] == 6)
+        local resetX, resetY = find("XY")
+        assert(foregrounds[resetY][resetX] == 8 and foregrounds[resetY][resetX + 1] == 2,
+            "Normal font weight must override inherited bold")
+        local orderX, orderY = find("Order")
+        assert(foregrounds[orderY][orderX] == 9,
+            "Later matching rules must win and invalid declarations must be ignored")
+        return { "mouse_click", 1, x + 5, y }
+    end },
+    { kind = "event", fn = function()
+        local x, y = find("Destination")
+        assert(x and foregrounds[y][x] == 2, "Styles must not leak into the next page")
+        return { "mouse_click", 1, 50, 1 }
+    end },
+}, function(_, path)
+    if path == "/next" then return html("Destination") end
+    return html([[<head><style>
+        .notice { color: red; }
+        #special { color: yellow; }
+        .notice { color: white; }
+        .link { color: cyan; }
+        .inline { color: white; }
+        .order { color: white; }
+        .order { color: red; color: invalid; }
+        </style></head><p class="notice" id="special"
+        style="text-align: center; background-color: #000">A<span class="inline" style="color: #cc4c4c">B</span>C
+        <a class="link" href="/next"><span>Link</span></a></p><p style="text-align: right; font-weight: bold">Bold</p>
+        <p style="font-style: italic">Italic</p><p style="text-decoration: underline">Under</p>
+        <p style="font-weight: bold">X<span style="font-weight: normal">Y</span></p>
+        <p class="order">Order</p>]])
+end)
+assert(requestsMade[2] == "site.local/next", "A centered styled link must remain clickable")
+
+runRich({
+    key("s"), typed("site.local/wrapped"),
+    { kind = "event", fn = function()
+        local x, y = find(string.rep("A", 50))
+        assert(x == 1 and screen[y + 1][49] == "A" and screen[y + 1][50] == "A",
+            "Each wrapped line must be independently aligned")
+        return { "mouse_click", 1, 50, 1 }
+    end },
+}, function()
+    return html('<style>p, .other { text-align: right }</style><p>'
+        .. string.rep("A", 52) .. "</p>")
+end)
+
+runRich({
+    key("s"), typed("site.local/emphasis"),
+    { kind = "event", fn = function()
+        local x, y = find("one two three")
+        assert(foregrounds[y][x] == 8 and foregrounds[y][x + 4] == 2
+            and foregrounds[y][x + 8] == 8, "Nested normal weight must restore the surrounding emphasis")
+        local underX, underY = find("under")
+        assert(foregrounds[underY][underX] == 6, "Underline tags must use the underline indicator")
+        return { "mouse_click", 1, 50, 1 }
+    end },
+}, function()
+    return html('<b>one <span style="font-weight: normal">two</span> three</b><p><u>under</u></p>')
+end)
+
+local styleInputs = { "site.local/styled", "quit" }
+index, output = 0, {}
+env.read = function()
+    index = index + 1
+    return assert(styleInputs[index], "Unexpected monochrome styling input")
+end
+env.wifi_http = { get = function() return html(
+    '<style>p { text-align: right; color: red }</style><p>Mono</p>') end }
+assert(load(source, "@web-browser.lua", "t", env))()
+displayed = table.concat(output, "")
+assert(displayed:find(string.rep(" ", 47) .. "Mono", 1, true),
+    "Alignment must work without color support")
+assert(not displayed:find("text-align", 1, true), "Stylesheets must not appear as page text")
 
 print("Wi-Fi browser tests passed")

@@ -83,7 +83,8 @@ Nth link. On computers without colour, links show `[N]` and forms show
 
 The browser uses `wifi_http`, not the public internet or ComputerCraft's HTTP
 API. It displays plain text and a terminal-friendly subset of HTML served with a
-`text/html` content type, including headings, links, lists, and simple tables.
+`text/html` content type, including headings, links, lists, simple tables, and
+a limited CSS subset for terminal colors, emphasis indicators, and alignment.
 Scripts, images, CSS layout, and full HTML rendering are not supported. Page
 contents are never executed. Wi-Fi traffic is not private or authenticated, so
 do not enter sensitive information.
