@@ -167,25 +167,29 @@ local function receivedata()
 end
 
 local function receiveWifiData()
-    if not wifi or type(wifi.receive) ~= "function" then return end
+    if not wifi then return end
+    local wifiHttp = wifi_http
+    if type(wifiHttp) ~= "table" then
+        local loaded, module = pcall(require, "wifi_http")
+        if not loaded or type(module) ~= "table" then
+            print("Wi-Fi HTTP unavailable: " .. tostring(module))
+            return
+        end
+        wifiHttp = module
+    end
     local previousError
     while true do
-        local sent, sendError = wifi.send(WIFI_DOMAIN, {
-            protocol = REDNET_PROTOCOL, type = "telemetry",
-        })
-        local packet, receiveError
-        if sent then
-            packet, receiveError = wifi.receive(2)
-        else
-            receiveError = sendError or "Could not request telemetry."
+        local response, receiveError = wifiHttp.get(WIFI_DOMAIN, "/telemetry", { timeout = 2 })
+        if response and not response.ok then
+            receiveError = "HTTP " .. tostring(response.status) .. ": " .. tostring(response.body)
         end
         if receiveError and receiveError ~= previousError then
             print("Wi-Fi telemetry failed: " .. tostring(receiveError))
         end
         previousError = receiveError
         local valid = false
-        if type(packet) == "table" and packet.domain == WIFI_DOMAIN:lower() then
-            valid = applyTelemetry(packet.message)
+        if response and response.ok then
+            valid = applyTelemetry(response.body)
         end
         wifiConnected = valid
         updateConnected()

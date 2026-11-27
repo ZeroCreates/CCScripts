@@ -1,5 +1,4 @@
 local PROTOCOL = "order_system_v1"
-local SERVER_NAME = "rift.local"
 local TIMEOUT = 5
 local ADDRESS_FILE = "provider-address.cfg"
 local providerAddress
@@ -117,25 +116,7 @@ local function openModems()
 end
 
 local function requestServer(message)
-    message.riftService = PROTOCOL
-    message.riftSession = rift.networkSession
-    local sent, sendError = wifi.send(SERVER_NAME, message)
-    if not sent then return nil, sendError or "Could not send to the order server." end
-    local deadline = os.clock() + TIMEOUT
-    while os.clock() < deadline do
-        local packet, receiveError = wifi.receive(deadline - os.clock())
-        if receiveError then return nil, receiveError end
-        if not packet then break end
-        local response = type(packet) == "table" and packet.message
-        if type(response) == "table" and response.riftService == PROTOCOL
-            and response.riftSession == rift.networkSession then
-            if response.type == "error" then
-                return nil, response.message or "The server rejected the request."
-            end
-            return response
-        end
-    end
-    return nil, "No response from the order server."
+    return rift.networkRequest(PROTOCOL, message, TIMEOUT)
 end
 
 local function request(message)

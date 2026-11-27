@@ -12,7 +12,10 @@ local function readSource(path)
 end
 
 local root = "Rift Launcher Scripts/"
-local launcher = readSource(root .. "launcher.lua")
+local launcher = ""
+for _, name in ipairs({ "network.lua", "tasks.lua", "system.lua", "apps.lua", "boot.lua" }) do
+    launcher = launcher .. readSource(root .. "launcher/" .. name)
+end
 local start = assert(launcher:find("riftModules.cache = function(ttl)", 1, true))
 local finish = assert(launcher:find("-- Shared Rift account client", start, true))
 local now = 0
@@ -56,21 +59,27 @@ assert(cache.get("a", loadValue) == 8, "An account change during a load must pre
 
 local accountStart = assert(launcher:find("riftModules.account = function(store, ui)", 1, true))
 local accountEnd = assert(launcher:find("riftModules.appName = function()", accountStart, true))
-local sent
+local sent, failure, badResponse
 env.riftWifiState = {
     session = "test",
     isConnected = function() return true end,
-    api = {
-        send = function(_, message) sent = message; return true end,
-        receive = function()
-            return { message = {
+}
+env.nativeRequire = function(name)
+    assert(name == "wifi_http")
+    return {
+        post = function(host, path, message, options)
+            assert(host == "rift.local" and path == "/rift" and options.timeout == 5)
+            if failure then return nil, failure end
+            if badResponse then return badResponse end
+            sent = message
+            return { ok = true, status = 200, body = {
                 riftService = "rift_account_v1", riftSession = "test",
                 type = sent.type == "logout" and "logged_out" or "authenticated",
                 username = sent.username,
             } }
         end,
-    },
-}
+    }
+end
 assert(load(launcher:sub(accountStart, accountEnd - 1), "@account", "t", env))()
 local stored
 local store = {
@@ -88,9 +97,16 @@ assert(bob.login("bob", "password") and alice.sessionUser() == "bob")
 assert(env.riftModules.accountRevision == revision + 1)
 assert(bob.logout() and alice.sessionUser() == nil)
 assert(env.riftModules.accountRevision == revision + 2)
-env.riftWifiState.api.receive = function() return nil, "router offline" end
+failure = "router offline"
 local loggedIn, loginError = alice.login("alice", "password")
 assert(not loggedIn and loginError == "router offline", "Wi-Fi receive errors must reach the caller")
+failure = nil
+badResponse = { ok = false, status = 503, body = "unavailable" }
+loggedIn, loginError = alice.login("alice", "password")
+assert(not loggedIn and loginError:find("503", 1, true), "HTTP errors must reach the caller")
+badResponse = { ok = true, status = 200, body = { riftSession = "wrong" } }
+loggedIn, loginError = alice.login("alice", "password")
+assert(not loggedIn and loginError == "Invalid response from the Rift server.")
 
 local function requestHarness(path, nextFunction)
     local source = readSource(root .. "apps/" .. path)

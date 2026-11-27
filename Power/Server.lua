@@ -425,6 +425,30 @@ end
 
 local function serveWifiTelemetry()
     if not wifiAvailable then return end
+    local loaded, wifiHttp = pcall(require, "wifi_http")
+    if not loaded or type(wifiHttp) ~= "table" then
+        print("Wi-Fi HTTP unavailable: " .. tostring(wifiHttp))
+        return
+    end
+    local server = wifiHttp.server()
+    server:get("/telemetry", function() return 200, buildTelemetry() end)
+    server:get("/", function()
+        local data = buildTelemetry()
+        local mode = data.OverclockMode and "Overclock" or (data.SleepMode and "Sleep" or "Normal")
+        local page = "<h1>ZeroFusion</h1>"
+            .. "<p>Alert: " .. (data.AlertMode and "ACTIVE" or "Normal") .. "</p>"
+            .. "<p>Reactor mode: " .. mode .. "</p>"
+            .. string.format("<p>Power held: %.2f%%<br>%s / %s</p>",
+                data.percent, prettyEnergy(data.energy), prettyEnergy(data.cap))
+            .. string.format("<p>Network power: %.2f%%<br>%s / %s</p>",
+                data.netpercent, prettyEnergy(data.netenergy), prettyEnergy(data.netcap))
+            .. "<p>Core temperature: " .. prettyTemp(data.plasmaTemp) .. "</p>"
+            .. "<p>Deuterium: " .. tostring(data.DeuteriumAmt) .. " mB</p>"
+            .. "<p>Tritium: " .. tostring(data.TritiumAmt) .. " mB</p>"
+            .. '<p><a href="/">Refresh readings</a></p>'
+            .. "<p>Read-only telemetry. Wi-Fi traffic is not private.</p>"
+        return 200, page, { ["Content-Type"] = "text/html" }
+    end)
     local previousError
     while true do
         local packet, receiveError = wifi.receive(2)
@@ -436,13 +460,9 @@ local function serveWifiTelemetry()
             sleep(1)
         else
             previousError = nil
-            if type(packet) == "table" and type(packet.message) == "table"
-                and packet.message.protocol == REDNET_PROTOCOL
-                and packet.message.type == "telemetry"
-                and type(packet.fromWan) == "string" and packet.fromWan ~= ""
-                and type(packet.fromLan) == "string" and packet.fromLan ~= "" then
-                local sent, sendError = wifi.sendWAN(packet.fromWan, packet.fromLan, buildTelemetry())
-                if not sent then print("Wi-Fi telemetry failed: " .. tostring(sendError)) end
+            if packet then
+                local sent, sendError = server:respond(packet)
+                if not sent then print("Wi-Fi HTTP reply failed: " .. tostring(sendError or "Invalid HTTP request")) end
             end
         end
     end

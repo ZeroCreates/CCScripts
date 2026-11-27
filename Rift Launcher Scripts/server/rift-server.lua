@@ -22,7 +22,6 @@ local getMailStats
 local handleCasinoRequest
 local getCasinoStats
 local serverWifi
-local previousReceiveError
 local senderRoutes = {}
 
 local function logValue(value)
@@ -60,48 +59,16 @@ local function networkSend(recipient, message, protocol)
     end
     message.riftService = protocol
     message.riftSession = route.session
-    local sent, sendError = serverWifi.sendWAN(route.sourceWan, route.lan, message)
-    local details = logValue(protocol) .. " " .. logValue(message.type)
-        .. " to " .. logValue(route.address)
-    if sent then
-        logEvent("REPLY SENT", details)
-    else
-        local failure = sendError
-        if failure == nil then
-            failure = route.wan
-                and "WAN route rejected by Wi-Fi (no reason provided)"
-                or "LAN route rejected by Wi-Fi (no reason provided)"
-        end
-        logEvent("REPLY FAILED", details .. " | " .. logValue(tostring(failure)))
-    end
-    return sent, sendError
+    route.response = message
+    return true
 end
 
-local function networkReceive(timeout)
-    if not serverWifi then return nil end
-    local packet, receiveError = serverWifi.receive(timeout)
-    if packet == nil then
-        if receiveError ~= nil then
-            local currentError = tostring(receiveError)
-            if currentError ~= previousReceiveError then
-                logEvent("RECEIVE FAILED", logValue(currentError))
-            end
-            previousReceiveError = currentError
-        elseif previousReceiveError then
-            logEvent("RECEIVE RECOVERED")
-            previousReceiveError = nil
-        end
-        return nil
-    end
-    if previousReceiveError then
-        logEvent("RECEIVE RECOVERED")
-        previousReceiveError = nil
-    end
-    if type(packet) ~= "table" or type(packet.message) ~= "table" then
+local function networkReceive(request)
+    if type(request) ~= "table" or type(request.body) ~= "table" then
         logEvent("PACKET IGNORED", "Invalid packet or message")
         return nil
     end
-    local service, session = packet.message.riftService, packet.message.riftSession
+    local service, session = request.body.riftService, request.body.riftSession
     if service ~= ACCOUNT_PROTOCOL and service ~= PROTOCOL and service ~= MARKET_PROTOCOL
         and service ~= MAIL_PROTOCOL and service ~= CASINO_PROTOCOL then
         logEvent("PACKET IGNORED", "Unknown service: " .. logValue(service))
@@ -112,12 +79,12 @@ local function networkReceive(timeout)
         logEvent("PACKET IGNORED", "Invalid session")
         return nil
     end
-    local lan = packet.fromLan or packet.from
+    local lan = request.fromLan
     if type(lan) ~= "string" or lan == "" then
         logEvent("PACKET IGNORED", "Missing sender address")
         return nil
     end
-    local wan = packet.fromWan
+    local wan = request.fromWan
     if not validWanAddress(wan) then
         logEvent("PACKET IGNORED", "Invalid sender WAN address")
         return nil
@@ -126,11 +93,11 @@ local function networkReceive(timeout)
     local address = wan and (wan .. "/" .. lan) or lan
     local senderId = address .. "/" .. session
     senderRoutes[senderId] = {
-        wan = wan, sourceWan = packet.fromWan, lan = lan, address = address, session = session,
+        wan = wan, lan = lan, address = address, session = session,
     }
-    logEvent("REQUEST", logValue(service) .. " " .. logValue(packet.message.type)
+    logEvent("REQUEST", logValue(service) .. " " .. logValue(request.body.type)
         .. " from " .. logValue(address))
-    return senderId, packet.message, service
+    return senderId, request.body, service
 end
 
 local function setupServerWifi()
@@ -1208,10 +1175,8 @@ if type(handleCasinoRequest) ~= "function" or type(getCasinoStats) ~= "function"
     error("The Rift Casino server module did not provide its required handlers.", 0)
 end
 logEvent("SERVICE READY", "Casino")
-local function serveRequests()
 local previousCleanupError
-while true do
-    local senderId, message, receivedProtocol = networkReceive(1)
+local function maintainServices()
     local jobsCleaned, cleanupError = cleanupJobs()
     if not jobsCleaned then
         lastRequest = "Jobs cleanup failed: " .. tostring(cleanupError)
@@ -1224,6 +1189,13 @@ while true do
         logEvent("CLEANUP RECOVERED", "Jobs")
         previousCleanupError = nil
     end
+    if cleanupMarketOrders() then logEvent("CLEANUP", "Removed expired Market orders") end
+end
+
+local function handleHttpRequest(request)
+    local senderId, message, receivedProtocol = networkReceive(request)
+    if not senderId then return 400, "Invalid Rift request" end
+    local dispatched, dispatchError = pcall(function()
     local knownProtocol = receivedProtocol == ACCOUNT_PROTOCOL or receivedProtocol == PROTOCOL
         or receivedProtocol == MARKET_PROTOCOL or receivedProtocol == MAIL_PROTOCOL
         or receivedProtocol == CASINO_PROTOCOL
@@ -1286,9 +1258,63 @@ while true do
         end
         networkSend(senderId, response, CASINO_PROTOCOL)
     end
-    if senderId then senderRoutes[senderId] = nil end
-    if cleanupMarketOrders() then logEvent("CLEANUP", "Removed expired Market orders") end
+    end)
+    local response = senderRoutes[senderId].response
+    senderRoutes[senderId] = nil
+    if not dispatched then
+        logEvent("SERVICE FAILED", logValue(tostring(dispatchError)))
+        return 500, "Rift service failed"
+    end
+    if not response then
+        logEvent("REPLY FAILED", "Service returned no response")
+        return 500, "Rift service returned no response"
+    end
+    return 200, response
 end
+
+local function serveRequests()
+    local httpOk, wifiHttp = pcall(require, "wifi_http")
+    if not httpOk or type(wifiHttp) ~= "table" then
+        error("The wifi_http module is not available: " .. tostring(wifiHttp), 0)
+    end
+    local server = wifiHttp.server()
+    server:post("/rift", handleHttpRequest)
+    local navigation = '<p><a href="/">Home</a> | <a href="/jobs">Jobs</a> | '
+        .. '<a href="/market">Market</a> | <a href="/mail">Mail</a> | '
+        .. '<a href="/casino">Casino</a></p>'
+    local function page(path, title, content)
+        local body = "<h1>" .. title .. "</h1>" .. navigation .. content
+            .. "<p>Use the Rift Launcher apps to access these services.</p>"
+        server:get(path, function()
+            return 200, body, { ["Content-Type"] = "text/html" }
+        end)
+    end
+    page("/", "Rift Network", "<p>Welcome to the Rift Wi-Fi network.</p>"
+        .. "<p>Choose a service above to learn more.</p>"
+        .. "<p>Wi-Fi traffic is not private or authenticated.</p>")
+    page("/jobs", "Rift Jobs", "<p>Browse, post, and manage jobs using the Jobs app.</p>")
+    page("/market", "Rift Market", "<p>Browse products and orders using the Market apps.</p>")
+    page("/mail", "Rift Mail", "<p>Send and read messages using the Mail app.</p>")
+    page("/casino", "Rift Casino", "<p>Play games using the Casino app.</p>")
+    local previousReceiveError
+    while true do
+        local packet, receiveError = serverWifi.receive(1)
+        if receiveError then
+            if receiveError ~= previousReceiveError then
+                logEvent("RECEIVE FAILED", logValue(tostring(receiveError)))
+            end
+            previousReceiveError = receiveError
+            sleep(1)
+        else
+            if previousReceiveError then logEvent("RECEIVE RECOVERED") end
+            previousReceiveError = nil
+            if packet then
+                local sent, sendError = server:respond(packet)
+                if not sent then logEvent("REPLY FAILED", logValue(tostring(sendError or "Invalid HTTP request"))) end
+            end
+        end
+        maintainServices()
+    end
 end
 
 local ok, serverError = pcall(function()

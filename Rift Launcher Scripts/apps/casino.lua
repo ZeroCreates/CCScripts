@@ -1,6 +1,5 @@
 local HOST_BASE_URL = "https://rift.zerocreates.org/"
 local CASINO_PROTOCOL = "rift_casino_wallet_v1"
-local CASINO_SERVER = "rift.local"
 local TIMEOUT = 5
 local transactionSequence = 0
 if type(rift) ~= "table" or type(rift.account) ~= "table" then
@@ -134,29 +133,18 @@ local function nextRequestId()
 end
 
 local function serverRequest(message)
-    message.riftService = CASINO_PROTOCOL
-    message.riftSession = rift.networkSession
     message.requestId = message.requestId or nextRequestId()
+    local lastError
     for _ = 1, 2 do
-        local sent, sendError = wifi.send(CASINO_SERVER, message)
-        if not sent then return nil, sendError or "Could not send to Rift Casino." end
-        local deadline = os.clock() + TIMEOUT
-        while os.clock() < deadline do
-            local packet, receiveError = wifi.receive(deadline - os.clock())
-            if receiveError then return nil, receiveError end
-            if not packet then break end
-            local response = type(packet) == "table" and packet.message
-            if type(response) == "table" and response.riftService == CASINO_PROTOCOL
-                and response.riftSession == rift.networkSession
-                and (response.requestId == nil or response.requestId == message.requestId) then
-                if response.type == "error" then
-                    return nil, response.message or "Casino server rejected the request."
-                end
-                return response
-            end
+        local response, err = rift.networkRequest(CASINO_PROTOCOL, message, TIMEOUT)
+        if response then
+            if response.requestId == nil or response.requestId == message.requestId then return response end
+            return nil, "Invalid response from the Casino server."
         end
+        lastError = err
+        if err ~= "Request timed out" then return nil, err end
     end
-    return nil, "No matching response from the Casino server."
+    return nil, lastError
 end
 
 local walletApi = {}
