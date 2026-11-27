@@ -65,6 +65,51 @@ assert(displayed:find("Request failed: offline", 1, true))
 assert(displayed:find("response is not a text page", 1, true))
 assert(not displayed:find("hidden", 1, true))
 
+local downloadInputs = { "files.local/archive", "yes", "files.local/declined", "n", "quit" }
+local downloadIndex, downloadedFiles = 0, { ["Files/Downloads/archive (2).zip"] = "existing" }
+index, output = 0, {}
+env.read = function()
+    downloadIndex = downloadIndex + 1
+    return assert(downloadInputs[downloadIndex], "Unexpected download prompt")
+end
+env.fs = {
+    combine = function(directory, filename) return directory .. "/" .. filename end,
+    exists = function(path) return downloadedFiles[path] ~= nil or path == "Files/Downloads" end,
+    isDir = function(path) return path == "Files/Downloads" end,
+    makeDir = function(path) assert(path == "Files/Downloads") end,
+    open = function(path, mode)
+        assert(mode == "wb")
+        return {
+            write = function(contents) downloadedFiles[path] = contents end,
+            close = function() end,
+        }
+    end,
+}
+env.wifi_http = {
+    get = function(_, path)
+        local headers = { ["Content-Type"] = "application/octet-stream" }
+        if path == "/archive" then
+            headers["Content-Disposition"] = 'attachment; filename="archive (2).zip"'
+        else
+            headers["Content-Type"] = "application/pdf"
+        end
+        return {
+            status = 200, ok = true, body = "\0file\255",
+            headers = headers,
+        }
+    end,
+}
+assert(load(source, "@web-browser.lua", "t", env))()
+assert(downloadedFiles["Files/Downloads/archive (2) (2).zip"] == "\0file\255",
+    "Accepted downloads must preserve binary contents and avoid overwriting existing files")
+assert(downloadedFiles["Files/Downloads/declined"] == nil,
+    "Declined downloads must not be written")
+displayed = table.concat(output, "\n")
+assert(displayed:find("Download archive (2).zip to Files/Downloads?", 1, true))
+assert(displayed:find("Download declined to Files/Downloads?", 1, true))
+assert(displayed:find("Download complete.", 1, true))
+assert(displayed:find("Download declined.", 1, true))
+
 local errors = {}
 env.wifi_http = false
 env.printError = function(text) errors[#errors + 1] = text end

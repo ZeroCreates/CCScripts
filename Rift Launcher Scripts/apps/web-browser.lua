@@ -475,6 +475,78 @@ local function bookmarkIndex(address)
     end
 end
 
+local function responseHeader(headers, name)
+    if type(headers) == "table" then
+        for key, value in pairs(headers) do
+            if type(key) == "string" and key:lower() == name and type(value) == "string" then
+                return value
+            end
+        end
+    end
+end
+
+local function downloadFileName(address, disposition)
+    local filename, extendedFilename
+    if disposition then
+        for parameter in disposition:gmatch(";([^;]+)") do
+            local name, value = parameter:match("^%s*([^=]+)%s*=%s*(.-)%s*$")
+            if name and value then
+                name = name:lower()
+                value = value:match('^"(.*)"$') or value
+                if name == "filename*" then
+                    extendedFilename = value:gsub("^[Uu][Tt][Ff]%-8''", "")
+                    extendedFilename = extendedFilename:gsub("%%(%x%x)", function(hex)
+                        return string.char(tonumber(hex, 16))
+                    end)
+                elseif name == "filename" then
+                    filename = value
+                end
+            end
+        end
+    end
+    filename = extendedFilename or filename
+    if not filename or filename == "" then
+        filename = address.path:match("^[^?]*"):gsub("/+$", ""):match("([^/]+)$")
+    end
+    filename = (filename or "download"):gsub("[/\\:%c]", "_"):gsub("[%. ]+$", "")
+    if filename == "" or filename == "." or filename == ".." then filename = "download" end
+    return filename
+end
+
+local function saveDownload(filename, contents)
+    if type(fs) ~= "table" or type(fs.makeDir) ~= "function" or type(fs.combine) ~= "function"
+        or type(fs.exists) ~= "function" or type(fs.open) ~= "function" then
+        return false, "File access is unavailable."
+    end
+    local directory = "Files/Downloads"
+    if not fs.exists(directory) then
+        local made, makeError = pcall(fs.makeDir, directory)
+        if not made then return false, "Could not create Downloads folder: " .. tostring(makeError) end
+    end
+    if type(fs.isDir) == "function" and not fs.isDir(directory) then
+        return false, "Files/Downloads is not a folder."
+    end
+
+    local base, extension = filename:match("^(.*)(%.[^.]*)$")
+    if not base then base, extension = filename, "" end
+    local destination = fs.combine(directory, filename)
+    local suffix = 2
+    while fs.exists(destination) do
+        destination = fs.combine(directory, base .. " (" .. suffix .. ")" .. extension)
+        suffix = suffix + 1
+    end
+
+    local file, openError = fs.open(destination, "wb")
+    if not file then return false, "Could not create download: " .. tostring(openError or "unknown error") end
+    local wrote, writeError = pcall(file.write, contents)
+    local closed, closeError = pcall(file.close)
+    if not wrote or not closed then
+        if type(fs.delete) == "function" then pcall(fs.delete, destination) end
+        return false, "Could not save download: " .. tostring(wrote and closeError or writeError)
+    end
+    return true, destination
+end
+
 local function openPage(address, addHistory, postBody)
     local ip = type(wifi) == "table" and type(wifi.getIP) == "function" and wifi.getIP()
     if not ip or ip == "" then
@@ -507,13 +579,38 @@ local function openPage(address, addHistory, postBody)
     end
     current = address
     status = response.status
-    local contentType
-    if type(response.headers) == "table" then
-        for key, value in pairs(response.headers) do
-            if type(key) == "string" and key:lower() == "content-type" and type(value) == "string" then
-                contentType = value
+    local contentType = responseHeader(response.headers, "content-type")
+    local disposition = responseHeader(response.headers, "content-disposition")
+    local mediaType = contentType and contentType:match("^%s*([^;%s]+)")
+    local isAttachment = disposition
+        and (disposition:lower():match("^%s*attachment[%s;]") or disposition:lower():match("^%s*attachment$"))
+    local isNonText = mediaType and not mediaType:lower():match("^text/")
+        and mediaType:lower() ~= "application/xhtml+xml"
+        and mediaType:lower() ~= "application/json"
+        and mediaType:lower() ~= "application/xml"
+        and mediaType:lower() ~= "application/javascript"
+        and mediaType:lower() ~= "application/rss+xml"
+        and mediaType:lower() ~= "application/atom+xml"
+    if response.ok and (isAttachment or isNonText) then
+        local filename = downloadFileName(address, disposition)
+        local answer = promptLine("Download " .. filename .. " to Files/Downloads? [y/N]: ", nil, "n")
+        local confirmation = answer and answer:lower():match("^%s*(.-)%s*$")
+        if confirmation == "y" or confirmation == "yes" then
+            local saved, result = saveDownload(filename, response.body)
+            if saved then
+                body = "Downloaded " .. filename .. " to " .. result .. "."
+                message = "Download complete."
+            else
+                body = result
+                message = "Download failed."
             end
+        else
+            body = "Download declined: " .. filename
+            message = "Download declined."
         end
+        links, forms, pageTitle = {}, {}, filename
+        offset = 1
+        return
     end
     body, links, forms, pageTitle = renderBody(response.body, contentType)
     offset = 1

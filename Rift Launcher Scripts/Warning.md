@@ -7,6 +7,8 @@ https://rift.zerocreates.org/
 
 Do not rely on these development scripts for normal use unless you are specifically testing or debugging them.
 
+For profile app development, see the [Rift Launcher app API](launcher-api.md).
+
 ## Launcher updates
 
 `launcher.lua` is the small starter installed at `/launcher.lua`. On first boot it
@@ -125,6 +127,8 @@ server:run()
 
 The domain must be unique and online, and wireless clients need a running
 router bridge. See the Wi-Fi API reference above for connection and server setup.
+For website authors, see the [Wi-Fi browser website API](apps/web-browser-api.md)
+for supported markup, form requests, and download responses.
 
 ## App caching
 
