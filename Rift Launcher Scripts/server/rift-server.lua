@@ -10,8 +10,13 @@ local TEMP_FILE = "jobs.db.tmp"
 local ACCOUNTS_FILE = "accounts.db"
 local ACCOUNTS_BACKUP_FILE = "accounts.db.bak"
 local ACCOUNTS_TEMP_FILE = "accounts.db.tmp"
+local WEB_SESSIONS_FILE = "web-sessions.db"
+local WEB_SESSIONS_BACKUP_FILE = "web-sessions.db.bak"
+local WEB_SESSIONS_TEMP_FILE = "web-sessions.db.tmp"
 local state
 local sessions = {}
+local webSessions = {}
+local webSessionsStorageFault = false
 local handleJobsRequest
 local cleanupJobs
 local handleMarketRequest
@@ -308,6 +313,98 @@ local function saveAccounts()
     return true
 end
 
+local function loadWebSessions()
+    local path = WEB_SESSIONS_FILE
+    if not fs.exists(path) then
+        if not fs.exists(WEB_SESSIONS_BACKUP_FILE) then return end
+        path = WEB_SESSIONS_BACKUP_FILE
+    end
+    local file, openError = fs.open(path, "r")
+    if not file then error("Could not read web sessions: " .. tostring(openError), 0) end
+    local contents = file.readAll()
+    file.close()
+    local ok, saved = pcall(textutils.unserialize, contents)
+    if not ok or type(saved) ~= "table" or saved.version ~= 1 or type(saved.sessions) ~= "table" then
+        error("Saved web sessions are invalid; refusing to overwrite them.", 0)
+    end
+    local count = 0
+    for id, username in pairs(saved.sessions) do
+        count = count + 1
+        if count > 4096 or type(id) ~= "string" or #id < 3 or #id > 320 or id:find("%c")
+            or type(username) ~= "string" or #username > 24
+            or not state.accounts[username:lower()]
+            or state.accounts[username:lower()].username ~= username then
+            error("Saved web sessions are invalid; refusing to overwrite them.", 0)
+        end
+    end
+    webSessions = saved.sessions
+    for id, username in pairs(webSessions) do sessions[id] = username end
+    if path == WEB_SESSIONS_BACKUP_FILE then
+        fs.move(WEB_SESSIONS_BACKUP_FILE, WEB_SESSIONS_FILE)
+    elseif fs.exists(WEB_SESSIONS_BACKUP_FILE) then
+        fs.delete(WEB_SESSIONS_BACKUP_FILE)
+    end
+end
+
+local function saveWebSessions()
+    if webSessionsStorageFault then
+        return false, "Web session storage needs server restart and recovery."
+    end
+    local ok, err = pcall(function()
+        local file, openError = fs.open(WEB_SESSIONS_TEMP_FILE, "w")
+        if not file then error("Could not create temporary file: " .. tostring(openError), 0) end
+        file.write(textutils.serialize({ version = 1, sessions = webSessions }))
+        file.close()
+        if fs.exists(WEB_SESSIONS_BACKUP_FILE) then fs.delete(WEB_SESSIONS_BACKUP_FILE) end
+        if fs.exists(WEB_SESSIONS_FILE) then fs.move(WEB_SESSIONS_FILE, WEB_SESSIONS_BACKUP_FILE) end
+        local moved, moveError = pcall(fs.move, WEB_SESSIONS_TEMP_FILE, WEB_SESSIONS_FILE)
+        if not moved then
+            if fs.exists(WEB_SESSIONS_BACKUP_FILE) then
+                local restored, restoreError = pcall(fs.move, WEB_SESSIONS_BACKUP_FILE, WEB_SESSIONS_FILE)
+                if not restored then
+                    webSessionsStorageFault = true
+                    error("Could not restore web session backup: " .. tostring(restoreError), 0)
+                end
+            end
+            error(moveError, 0)
+        end
+    end)
+    if not ok then
+        logEvent("STATE FAILED", "Could not save web sessions: " .. logValue(tostring(err)))
+        return false, "Could not save the web session."
+    end
+    local cleaned, cleanupError = pcall(function()
+        if fs.exists(WEB_SESSIONS_BACKUP_FILE) then fs.delete(WEB_SESSIONS_BACKUP_FILE) end
+    end)
+    if not cleaned then
+        logEvent("STATE WARNING", "Could not remove web session backup: " .. logValue(tostring(cleanupError)))
+    end
+    return true
+end
+
+local function setSession(senderId, username)
+    local route = senderRoutes[senderId]
+    if (route and route.web) or webSessions[senderId] then
+        if #senderId > 320 or senderId:find("%c") then
+            return false, "The web session address is invalid."
+        end
+        if username and not webSessions[senderId] then
+            local count = 0
+            for _ in pairs(webSessions) do count = count + 1 end
+            if count >= 4096 then return false, "Web session storage is full." end
+        end
+        local previous = webSessions[senderId]
+        webSessions[senderId] = username
+        local saved, saveError = saveWebSessions()
+        if not saved then
+            webSessions[senderId] = previous
+            return false, saveError
+        end
+    end
+    sessions[senderId] = username
+    return true
+end
+
 local function sendError(senderId, message, protocol)
     networkSend(senderId, { type = "error", message = message }, protocol or ACCOUNT_PROTOCOL)
 end
@@ -431,7 +528,10 @@ local function registerAccount(senderId, message, protocol)
         state.accounts[key] = nil
         return sendError(senderId, saveError, protocol)
     end
-    sessions[senderId] = username
+    local sessionSaved, sessionError = setSession(senderId, username)
+    if not sessionSaved then
+        return sendError(senderId, "Account created, but sign-in failed: " .. sessionError, protocol)
+    end
     networkSend(senderId, { type = "authenticated", username = username }, protocol or ACCOUNT_PROTOCOL)
 end
 
@@ -505,7 +605,8 @@ local function loginAccount(senderId, message, protocol)
         end
         return sendError(senderId, "Username or password is incorrect.", protocol)
     end
-    sessions[senderId] = account.username
+    local sessionSaved, sessionError = setSession(senderId, account.username)
+    if not sessionSaved then return sendError(senderId, sessionError, protocol) end
     networkSend(senderId, { type = "authenticated", username = account.username }, protocol or ACCOUNT_PROTOCOL)
 end
 
@@ -626,7 +727,8 @@ local function handleAccountRequest(senderId, message, protocol)
         return handleAccountData(senderId, message, protocol)
     end
     if message.type == "logout" then
-        sessions[senderId] = nil
+        local saved, saveError = setSession(senderId, nil)
+        if not saved then return sendError(senderId, saveError, protocol) end
         return networkSend(senderId, { type = "logged_out" }, protocol or ACCOUNT_PROTOCOL)
     end
     sendError(senderId, "The Rift account endpoint only accepts account requests.", protocol)
@@ -1008,7 +1110,8 @@ local function drawMonitorDashboard(page, pageNumber, pageCount, rowsPerPage, bo
     elseif page.type == "sessions" then
         local activeSessions = {}
         for computerId, username in pairs(sessions) do
-            table.insert(activeSessions, { computerId = computerId, username = username })
+            local address = computerId:match("^(.*)/[^/]+$") or "<invalid>"
+            table.insert(activeSessions, { computerId = address, username = username })
         end
         table.sort(activeSessions, function(first, second)
             return first.username:lower() < second.username:lower()
@@ -1121,6 +1224,7 @@ logEvent("STARTUP", "Loading Jobs and account state")
 local legacyAccountsEmbedded
 state, legacyAccountsEmbedded = loadState()
 persistAccountMigration(legacyAccountsEmbedded)
+loadWebSessions()
 logEvent("STARTUP", "Loading Jobs service")
 local jobsServerPath = fs.combine(fs.getDir(shell.getRunningProgram()), "rift-server-jobs.lua")
 local jobsServerChunk, jobsLoadError = loadfile(jobsServerPath)
@@ -1192,9 +1296,10 @@ local function maintainServices()
     if cleanupMarketOrders() then logEvent("CLEANUP", "Removed expired Market orders") end
 end
 
-local function handleHttpRequest(request)
+local function handleHttpRequest(request, isWebsite)
     local senderId, message, receivedProtocol = networkReceive(request)
     if not senderId then return 400, "Invalid Rift request" end
+    senderRoutes[senderId].web = isWebsite == true
     local dispatched, dispatchError = pcall(function()
     local knownProtocol = receivedProtocol == ACCOUNT_PROTOCOL or receivedProtocol == PROTOCOL
         or receivedProtocol == MARKET_PROTOCOL or receivedProtocol == MAIL_PROTOCOL
@@ -1205,7 +1310,7 @@ local function handleHttpRequest(request)
         sendError(senderId, "Too many requests. Try again later.", receivedProtocol)
     elseif senderId and receivedProtocol == ACCOUNT_PROTOCOL then
         requestsByService.login = requestsByService.login + 1
-        lastRequest = "Login from #" .. senderId .. "  /  "
+        lastRequest = "Login from #" .. senderRoutes[senderId].address .. "  /  "
             .. tostring(type(message) == "table" and message.type or "invalid request")
         handleAccountRequest(senderId, message, ACCOUNT_PROTOCOL)
     elseif senderId and receivedProtocol == PROTOCOL then
@@ -1213,11 +1318,11 @@ local function handleHttpRequest(request)
         if requestType == "login" or requestType == "register" or requestType == "logout" or requestType == "lookup"
             or requestType == "get_data" or requestType == "set_data" then
             requestsByService.login = requestsByService.login + 1
-            lastRequest = "Legacy login from #" .. senderId .. "  /  " .. requestType
+            lastRequest = "Legacy login from #" .. senderRoutes[senderId].address .. "  /  " .. requestType
             handleAccountRequest(senderId, message, PROTOCOL)
         else
             requestsByService.jobs = requestsByService.jobs + 1
-            lastRequest = "Jobs from #" .. senderId .. "  /  "
+            lastRequest = "Jobs from #" .. senderRoutes[senderId].address .. "  /  "
                 .. tostring(requestType or "invalid request")
             local username = sessions[senderId]
             local response
@@ -1230,12 +1335,12 @@ local function handleHttpRequest(request)
         end
     elseif senderId and receivedProtocol == MARKET_PROTOCOL then
         requestsByService.market = requestsByService.market + 1
-        lastRequest = "Market from #" .. senderId .. "  /  "
+        lastRequest = "Market from #" .. senderRoutes[senderId].address .. "  /  "
             .. tostring(type(message) == "table" and message.type or "invalid request")
         handleMarketRequest(senderId, message)
     elseif senderId and receivedProtocol == MAIL_PROTOCOL then
         requestsByService.mail = requestsByService.mail + 1
-        lastRequest = "Rift Mail from #" .. senderId .. "  /  "
+        lastRequest = "Rift Mail from #" .. senderRoutes[senderId].address .. "  /  "
             .. tostring(type(message) == "table" and message.type or "invalid request")
         local username = sessions[senderId]
         local response
@@ -1247,7 +1352,7 @@ local function handleHttpRequest(request)
         networkSend(senderId, response, MAIL_PROTOCOL)
     elseif senderId and receivedProtocol == CASINO_PROTOCOL then
         requestsByService.casino = requestsByService.casino + 1
-        lastRequest = "Rift Casino from #" .. senderId .. "  /  "
+        lastRequest = "Rift Casino from #" .. senderRoutes[senderId].address .. "  /  "
             .. tostring(type(message) == "table" and message.type or "invalid request")
         local username = sessions[senderId]
         local response
@@ -1279,23 +1384,12 @@ local function serveRequests()
     end
     local server = wifiHttp.server()
     server:post("/rift", handleHttpRequest)
-    local navigation = '<p><a href="/">Home</a> | <a href="/jobs">Jobs</a> | '
-        .. '<a href="/market">Market</a> | <a href="/mail">Mail</a> | '
-        .. '<a href="/casino">Casino</a></p>'
-    local function page(path, title, content)
-        local body = "<h1>" .. title .. "</h1>" .. navigation .. content
-            .. "<p>Use the Rift Launcher apps to access these services.</p>"
-        server:get(path, function()
-            return 200, body, { ["Content-Type"] = "text/html" }
-        end)
-    end
-    page("/", "Rift Network", "<p>Welcome to the Rift Wi-Fi network.</p>"
-        .. "<p>Choose a service above to learn more.</p>"
-        .. "<p>Wi-Fi traffic is not private or authenticated.</p>")
-    page("/jobs", "Rift Jobs", "<p>Browse, post, and manage jobs using the Jobs app.</p>")
-    page("/market", "Rift Market", "<p>Browse products and orders using the Market apps.</p>")
-    page("/mail", "Rift Mail", "<p>Send and read messages using the Mail app.</p>")
-    page("/casino", "Rift Casino", "<p>Play games using the Casino app.</p>")
+    local webPath = fs.combine(fs.getDir(shell.getRunningProgram()), "rift-server-web.lua")
+    local webChunk, webError = loadfile(webPath)
+    if not webChunk then error("Could not load the Rift website at " .. webPath .. ": " .. tostring(webError), 0) end
+    local createWebsite = webChunk()
+    if type(createWebsite) ~= "function" then error("The Rift website module is invalid.", 0) end
+    createWebsite(function(request) return handleHttpRequest(request, true) end)(server)
     local previousReceiveError
     while true do
         local packet, receiveError = serverWifi.receive(1)

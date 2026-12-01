@@ -79,7 +79,7 @@ local function request(wan)
 end
 assert(request("1.2.3.4") == "192.168.1.2/test")
 assert(request("5.6.7.8") == "5.6.7.8/192.168.1.2/test")
-local dispatchStart = assert(source:find("local function handleHttpRequest(request)", 1, true))
+local dispatchStart = assert(source:find("local function handleHttpRequest(request", 1, true))
 local dispatchEnd = assert(source:find("local function serveRequests()", dispatchStart, true))
 local dispatchEnv = setmetatable({
     networkReceive = receive, networkSend = send, senderRoutes = routes,

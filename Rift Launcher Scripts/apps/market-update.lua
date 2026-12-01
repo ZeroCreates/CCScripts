@@ -113,6 +113,11 @@ if config.role == "server" then
         source = "computercraft/server/rift-server-casino.lua",
         destination = fs.combine(installDirectory, "rift-server-casino.lua"),
     })
+    table.insert(files, {
+        name = "rift-server-web.lua",
+        source = "computercraft/server/rift-server-web.lua",
+        destination = fs.combine(installDirectory, "rift-server-web.lua"),
+    })
 end
 
 local staged = {}

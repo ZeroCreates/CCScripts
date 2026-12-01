@@ -54,7 +54,8 @@ HTTP replies are broadcast to every connected client on the requester's router.
 Other clients can read responses, including account data and mail; thread tokens and
 session identifiers do not provide confidentiality or authentication. Do not use this
 system for sensitive information on untrusted networks. Open wireless LAN traffic is
-readable. Update the mod, launcher, apps, and server together: this protocol is not
+readable; password-protected wireless links are encrypted. Update the mod,
+launcher, apps, and server together: this protocol is not
 compatible with the earlier Rift Wi-Fi or rednet protocols.
 
 The combined server prints timestamped UTC status logs to its terminal for startup,
@@ -74,11 +75,14 @@ a domain or WAN address such as `site.local/news` or `wifi://site.local/news`.
 Links are coloured and clickable, headings and bold text are coloured, and form
 controls are drawn on the page: click a text box to type into it, tick
 checkboxes and radio buttons, click a drop-down to cycle its options, and click a
-button to submit (after a confirmation). Drag the scrollbar or use the mouse
+button to submit. Finishing the only editable text field also submits its form.
+There is no destination confirmation, so check the form before submitting.
+Drag the scrollbar or use the mouse
 wheel to scroll. Bookmarks are saved in private launcher storage when available.
 There is no always-on prompt on colour computers: press any key (or click the address bar) to type an address or a command such as `next`, `prev`, `back`,
 `forward`, `reload`, `home`, `bookmark`, `bookmarks`, `quit`, and `#N` for the
-Nth link. On computers without colour, links show `[N]` and forms show
+Nth link. Use `clear site data` to clear saved cookies, logins, and the Rift
+website session from private profile storage. On computers without colour, links show `[N]` and forms show
 `[form N]` instead, and there is no mouse support.
 
 The browser uses `wifi_http`, not the public internet or ComputerCraft's HTTP
@@ -86,11 +90,11 @@ API. It displays plain text and a terminal-friendly subset of HTML served with a
 `text/html` content type, including headings, links, lists, simple tables, and
 a limited CSS subset for terminal colors, emphasis indicators, and alignment.
 Scripts, images, CSS layout, and full HTML rendering are not supported. Page
-contents are never executed. Wi-Fi traffic is not private or authenticated, so
-do not enter sensitive information.
+contents are never executed. See the transport limitations above before sending
+sensitive information.
 
-Forms are filled in on the page on colour computers. Elsewhere they appear as `[form N]`; enter `form N`, fill in the fields, choose a submit
-button if needed, and confirm the destination. The browser supports GET and POST
+Forms are filled in on the page on colour computers. Elsewhere they appear as `[form N]`; enter `form N`, fill in the fields, and choose a submit
+button if needed. The browser supports GET and POST
 with URL-encoded fields, text, password, hidden, checkbox, radio, single-select,
 and single-line textarea controls. Enter `:cancel` at any form prompt to cancel;
 that exact value cannot be entered into a field. Form, textarea, select, option, and button
@@ -98,12 +102,47 @@ tags need closing tags. It supports required and disabled fields, and readonly
 text fields; unsupported controls, constraints, or encodings are reported rather
 than submitted. GET values appear in the address and navigation history. POST
 responses are not resubmitted by `reload` or `back`, which use GET instead.
-Password masking does not protect data on the network.
+Password masking only hides input on the screen.
+The browser asks before saving a same-site login and fills saved credentials
+without submitting them. Cookies and saved logins use the launcher's private
+profile storage, encrypted with a local key; this does not change the transport
+limitations described above. See the [browser API reference](apps/web-browser-api.md)
+for cookie limitations and how to clear site data.
 
 The combined Rift server hosts a built-in site at `rift.local` with links to
-information about Jobs, Market, Mail, and Casino. Start the server and open
-`rift.local` in the browser. The site is informational; use the corresponding
-launcher apps to access the services.
+Jobs, Market, Mail, and the Casino wallet. Start the server and open
+`rift.local` in the browser. Website sign-ins survive server restarts and
+can be revoked by signing out. The server's `web-sessions.db` and its backup
+contain session identifiers and need protection. Clearing browser site data
+does not revoke the server-side session. Casino games still require the Casino app.
+
+## Standalone website search
+
+Run `server/web-search.lua` on a separate ComputerCraft computer with the
+Wi-Fi Router mod, `wifi_http`, and a modem. With an attached router, it
+configures the router from `/rift/network.json`, or prompts for an SSID and
+password if the file is absent, then connects and runs the router bridge.
+Prompted credentials are not saved to that file and will be requested again
+on restart. Changing router credentials disconnects its clients. Without an attached
+router, it uses an existing connection or connects with those settings, falling
+back to the open `Rift` network. It registers `search.local`; pass another domain as the first argument
+to use a different name. A computer has one active domain per router, so use
+a different computer from the Rift server if both sites must stay online.
+Open `search.local` in the Wi-Fi browser.
+
+Search is public. Select **List your website**, enter a Wi-Fi address, then
+provide a title, short description, and a unique owner token of 16-128
+characters. The first listing for an address claims it; the search service
+does not verify website ownership. The same token is required to update or
+remove that listing. Choose a long random token and keep a backup: there is no
+token recovery. After a successful save, the browser offers to save it in the
+launcher's private profile storage and autofill it when managing that address.
+Clearing browser site data removes the saved token but not the listing.
+
+The server stores up to 1000 listings in `web-directory.db` in its working
+directory. This file and its temporary backup contain owner tokens in
+plaintext; protect them and back up the directory. Tokens travel in POST
+requests and are subject to the transport limitations above.
 
 For example, after connecting a server computer to the router and registering
 `site.local` with `wifi.registerDomain`, you can host a separate site by running:

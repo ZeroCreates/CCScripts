@@ -147,7 +147,26 @@ local serverSource = readSource("Rift Launcher Scripts/server/rift-server.lua")
 local first = assert(serverSource:find("local function serveRequests()", 1, true))
 local last = assert(serverSource:find("\nlocal ok, serverError = pcall", first, true))
 local getRoutes, postRoutes = {}, {}
-local apiHandler = function() end
+local apiHandler = function(request)
+    local body = request.body
+    if body.type == "login" or body.type == "register" then
+        return 200, { type = "authenticated", username = body.username }
+    elseif body.type == "list_jobs" or body.type == "my_jobs" then
+        return 200, { jobs = { { id = 42, title = "<unsafe>", status = "open" } } }
+    elseif body.type == "get_catalog" or body.type == "get_provider_products" then
+        return 200, { products = {} }
+    elseif body.type == "my_orders" or body.type == "provider_list" then
+        return 200, { orders = {} }
+    elseif body.type == "list_categories" then
+        return 200, { categories = { "Inbox", "Fun & Games" } }
+    elseif body.type == "list" then
+        return 200, { messages = {} }
+    elseif body.type == "balance" then
+        return 200, { balance = 100 }
+    end
+    return 200, { type = "success" }
+end
+local websiteSource = readSource("Rift Launcher Scripts/server/rift-server-web.lua")
 local serverEnv = setmetatable({
     require = function(name)
         assert(name == "wifi_http")
@@ -158,6 +177,12 @@ local serverEnv = setmetatable({
             }
         end }
     end,
+    fs = { combine = function(a, b) return a .. "/" .. b end, getDir = function() return "server" end },
+    shell = { getRunningProgram = function() return "server/rift-server.lua" end },
+    loadfile = function(path)
+        assert(path == "server/rift-server-web.lua")
+        return assert(load(websiteSource, "@rift-server-web.lua", "t", _G))
+    end,
     handleHttpRequest = apiHandler,
     serverWifi = { receive = function() error("stop test") end },
 }, { __index = _G })
@@ -167,15 +192,16 @@ local started, reason = pcall(serve)
 assert(not started and tostring(reason):find("stop test", 1, true))
 assert(postRoutes["/rift"] == apiHandler, "The Rift API must keep its POST route")
 for _, path in ipairs({ "/", "/jobs", "/market", "/mail", "/casino" }) do
-    local code, page, headers = assert(getRoutes[path], "Missing page: " .. path)()
+    local code, page, headers = assert(getRoutes[path], "Missing page: " .. path)({
+        headers = { ["X-Rift-Web-Session"] = "web-test" }, fromLan = "192.168.1.2", fromWan = "1.2.3.4",
+    })
     assert(code == 200 and headers["Content-Type"] == "text/html")
     for _, target in ipairs({ "/", "/jobs", "/market", "/mail", "/casino" }) do
         assert(page:find('href="' .. target .. '"', 1, true), path .. " is missing " .. target)
     end
 end
 assert(not getRoutes["/rift"], "Website must not replace the Rift API")
-
-local paths = {}
+local paths, browserSession = {}, nil
 scenario = { "rift.local", "#2", "#3", "back", "quit" }
 index, output = 0, {}
 env.read = function()
@@ -183,10 +209,16 @@ env.read = function()
     return assert(scenario[index], "Unexpected input request")
 end
 env.wifi_http = {
-    get = function(host, path)
+    get = function(host, path, options)
         assert(host == "rift.local")
         paths[#paths + 1] = path
-        local code, page, headers = assert(getRoutes[path])()
+        local session = options.headers["X-Rift-Web-Session"]
+        assert(type(session) == "string" and session ~= "")
+        browserSession = browserSession or session
+        assert(browserSession == session, "The website session must remain stable during navigation")
+        local code, page, headers = assert(getRoutes[path])({
+            headers = options.headers, fromLan = "192.168.1.2", fromWan = "1.2.3.4",
+        })
         return { status = code, ok = true, body = page, headers = headers }
     end,
 }
@@ -194,6 +226,27 @@ assert(load(source, "@web-browser.lua", "t", env))()
 assert(table.concat(paths, ",") == "/,/jobs,/market,/jobs")
 displayed = table.concat(output, "\n")
 assert(displayed:find("Rift Jobs", 1, true) and displayed:find("Rift Market", 1, true))
+
+local originInputs = { "evil.local", "form 1", "rift.local", "form 1", "quit" }
+local originPosts = {}
+index = 0
+env.read = function()
+    index = index + 1
+    return assert(originInputs[index], "Unexpected origin test input")
+end
+env.wifi_http = {
+    get = function()
+        return { status = 200, ok = true, headers = { ["Content-Type"] = "text/html" },
+            body = '<form method="post" action="wifi://rift.local/"><input type="hidden" name="action" value="logout"><button>Submit</button></form>' }
+    end,
+    post = function(_, _, _, options)
+        originPosts[#originPosts + 1] = options.headers["X-Rift-Web-Session"] or false
+        return { status = 200, ok = true, body = "Done" }
+    end,
+}
+assert(load(source, "@web-browser.lua", "t", env))()
+assert(originPosts[1] == false and type(originPosts[2]) == "string",
+    "Cross-site forms must not carry the Rift website session")
 
 local formHtml = [[
 <form action="/search?old=1" method="GET">
@@ -210,9 +263,9 @@ local formHtml = [[
 <form action="https://example.com/"><input name="q"></form>
 ]]
 local formInputs = {
-    "site.local/forms", "form 1", "", "hello &+=", "y", "2", "Line 1", "y",
-    "back", "form 2", "alice", "secret", "y", "reload", "back",
-    "form 3", "form 4", "form 2", "bob", "secret2", "n", "form 1", ":cancel", "quit",
+    "site.local/forms", "form 1", "", "hello &+=", "y", "2", "Line 1",
+    "back", "form 2", "alice", "secret", "reload", "back",
+    "form 3", "form 4", "form 2", "bob", ":cancel", "form 1", ":cancel", "quit",
 }
 local formRequests, masks, defaults = {}, {}, {}
 index, output = 0, {}
@@ -251,9 +304,10 @@ assert(formRequests[4].method == "POST" and formRequests[4].host == "other.local
     and formRequests[4].path == "/submit?x=1"
     and formRequests[4].body == "user=alice&password=secret&send=Send")
 assert(formRequests[5].method == "GET" and formRequests[5].path == "/submit?x=1")
-assert(masks[12] == "*" and masks[20] == "*" and defaults[7] == "default")
+assert(masks[11] == "*" and masks[18] == "*" and defaults[7] == "default")
 displayed = table.concat(output, "\n")
 assert(displayed:find("[form 1]", 1, true) and displayed:find("[form 2]", 1, true))
+assert(not displayed:find("Wi-Fi traffic is not private", 1, true))
 assert(displayed:find("Unsupported form control: file", 1, true))
 assert(displayed:find("Only Wi-Fi addresses are supported", 1, true))
 assert(displayed:find("Form cancelled.", 1, true))
@@ -272,7 +326,7 @@ local markup = [[
 </form>
 <form><fieldset disabled><input name="skip"></fieldset></form>
 ]]
-local moreInputs = { "site.local/markup", "next", "form 1", "", "2", "y", "back", "form 2", "quit" }
+local moreInputs = { "site.local/markup", "next", "form 1", "", "2", "back", "form 2", "quit" }
 local sentBody
 index, output = 0, {}
 env.read = function()
@@ -420,7 +474,7 @@ requestsMade = runRich({
         local x, y = find("Send")
         return { "mouse_click", 1, x, y }
     end },
-    typed("y"), pos(50, 1),
+    pos(50, 1),
 }, function()
     return html([[<form action="/post" method="post">
 User: <input name="user"><br>Note: <input name="note"><br>
@@ -430,6 +484,26 @@ Color: <select name="color"><option value="a">A</option><option value="b">B</opt
 end)
 assert(requestsMade[2] == "POST site.local/post user=alice&note=hi+there&agree=on&color=b&go=Send",
     "Clicking inline form widgets must edit and submit the form")
+
+requestsMade = runRich({
+    key("s"), typed("site.local/search"),
+    click("Query:", 7), typed(""),
+    { kind = "event", fn = function()
+        assert(find("q is required."), "Required fields must still be validated")
+        local x, y = find("Query:")
+        return { "mouse_click", 1, x + 7, y }
+    end },
+    typed("hello"),
+    pos(50, 1),
+}, function(_, path)
+    if path == "/search" then
+        return html('<form action="/find"><div>Query: <input name="q" required></div>'
+            .. '<button name="go" value="search">Search</button></form>')
+    end
+    return html("Results")
+end)
+assert(requestsMade[2] == "site.local/find?q=hello&go=search",
+    "A valid single-field form must submit without confirmation")
 
 requestsMade = runRich({
     key("s"), typed("site.local/long"),

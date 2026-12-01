@@ -123,6 +123,7 @@ local function parseForm(rawAttributes, content)
     local form = {
         fields = {}, buttons = {}, widgets = {}, spans = {},
         action = attrs.action or "", method = attrs.method or "get",
+        autocomplete = type(attrs.autocomplete) == "string" and attrs.autocomplete:lower() or nil,
     }
     if type(form.action) ~= "string" or type(form.method) ~= "string" then
         form.error = "Invalid form action or method."
@@ -201,6 +202,7 @@ local function parseForm(rawAttributes, content)
                             kind = kind, name = field.name, required = field.required ~= nil,
                             value = field.value or ((kind == "checkbox" or kind == "radio") and "on" or ""),
                             checked = field.checked ~= nil,
+                            autocomplete = type(field.autocomplete) == "string" and field.autocomplete:lower() or nil,
                             readonly = field.readonly ~= nil
                                 and (kind == "text" or kind == "password" or kind == "textarea"),
                         }
@@ -611,6 +613,97 @@ local HOME_ADDRESS = "rift.local/"
 local BOOKMARK_FILE = "web-browser/bookmarks"
 local MAX_BOOKMARKS = 50
 local bookmarkStorage = type(rift) == "table" and type(rift.storage) == "table" and rift.storage or nil
+local SITE_DATA_FILE = "web-browser/site-data"
+local function newWebSession()
+    return "web-" .. tostring(os.getComputerID and os.getComputerID() or 0)
+        .. "-" .. tostring(os.epoch and os.epoch("utc") or math.floor(os.clock() * 1000))
+        .. "-" .. tostring(math.random(100000, 999999))
+end
+local siteData = { version = 1, session = newWebSession(), cookies = {}, logins = {} }
+local siteStorageReady = bookmarkStorage and type(bookmarkStorage.read) == "function"
+    and type(bookmarkStorage.write) == "function"
+local siteWarning
+
+local function validCookie(cookie)
+    return type(cookie) == "table" and type(cookie.host) == "string" and #cookie.host <= 253
+        and cookie.host:match("^[%w.-]+$") ~= nil
+        and type(cookie.path) == "string" and #cookie.path <= 1024 and cookie.path:sub(1, 1) == "/"
+        and not cookie.path:find("[%c;]")
+        and type(cookie.name) == "string" and #cookie.name > 0 and #cookie.name <= 128
+        and not cookie.name:find("[^%w!#$%%&'*+%-.%^_`|~]")
+        and type(cookie.value) == "string" and #cookie.value <= 4096
+        and not cookie.value:find('[%c%s,;"\\]')
+        and (cookie.expires == nil or type(cookie.expires) == "number"
+            and cookie.expires == cookie.expires and cookie.expires ~= math.huge
+            and cookie.expires ~= -math.huge)
+        and (cookie.sameSite == "strict" or cookie.sameSite == "lax")
+end
+
+local function validLogin(login)
+    return type(login) == "table" and type(login.host) == "string" and #login.host <= 253
+        and login.host:match("^[%w.-]+$") ~= nil
+        and type(login.page) == "string" and #login.page <= 2048 and login.page:sub(1, 1) == "/"
+        and type(login.action) == "string" and #login.action <= 2048 and login.action:sub(1, 1) == "/"
+        and type(login.usernameField) == "string" and #login.usernameField > 0 and #login.usernameField <= 128
+        and type(login.passwordField) == "string" and #login.passwordField > 0 and #login.passwordField <= 128
+        and type(login.username) == "string" and #login.username > 0 and #login.username <= 256
+        and type(login.password) == "string" and #login.password > 0 and #login.password <= 1024
+end
+
+local function validSiteData(data)
+    if type(data) ~= "table" or data.version ~= 1 or type(data.session) ~= "string"
+        or #data.session < 1 or #data.session > 64 or not data.session:match("^[%w%-]+$")
+        or type(data.cookies) ~= "table" or #data.cookies > 100
+        or type(data.logins) ~= "table" or #data.logins > 50 then return false end
+    local cookieCount, loginCount = 0, 0
+    for key in pairs(data.cookies) do
+        if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > #data.cookies then return false end
+        cookieCount = cookieCount + 1
+    end
+    for key in pairs(data.logins) do
+        if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > #data.logins then return false end
+        loginCount = loginCount + 1
+    end
+    if cookieCount ~= #data.cookies or loginCount ~= #data.logins then return false end
+    local hostSizes = {}
+    for _, cookie in ipairs(data.cookies) do
+        if not validCookie(cookie) then return false end
+        hostSizes[cookie.host] = (hostSizes[cookie.host] or 0) + #cookie.name + #cookie.value + 3
+        if hostSizes[cookie.host] > 8192 then return false end
+    end
+    for _, login in ipairs(data.logins) do if not validLogin(login) then return false end end
+    return true
+end
+
+local function saveSiteData()
+    if not siteStorageReady then
+        siteWarning = "Private site storage is unavailable; changes are not saved."
+        return false
+    end
+    local saved, err = bookmarkStorage.write(SITE_DATA_FILE, siteData)
+    if not saved then
+        siteWarning = "Could not save private site data: " .. tostring(err or "unknown error")
+        return false
+    end
+    return true
+end
+
+if siteStorageReady then
+    local saved, err = bookmarkStorage.read(SITE_DATA_FILE)
+    if saved ~= nil then
+        if validSiteData(saved) then siteData = saved
+        else
+            siteStorageReady = false
+            message = "Private site data is invalid; refusing to overwrite it."
+        end
+    elseif err and err ~= "Stored data was not found." then
+        siteStorageReady = false
+        message = "Could not read private site data: " .. tostring(err)
+    else
+        saveSiteData()
+        if siteWarning then message = siteWarning end
+    end
+end
 local bookmarks = {}
 if bookmarkStorage and type(bookmarkStorage.read) == "function" then
     local saved = bookmarkStorage.read(BOOKMARK_FILE)
@@ -643,6 +736,208 @@ local function responseHeader(headers, name)
         for key, value in pairs(headers) do
             if type(key) == "string" and key:lower() == name and type(value) == "string" then
                 return value
+            end
+        end
+    end
+end
+
+local function cookiePathMatches(cookiePath, path)
+    if path == cookiePath then return true end
+    return path:sub(1, #cookiePath) == cookiePath
+        and (cookiePath:sub(-1) == "/" or path:sub(#cookiePath + 1, #cookiePath + 1) == "/")
+end
+
+local function httpDate(value)
+    local day, month, year, hour, minute, second = value:match(
+        "^%a%a%a, (%d%d) (%a%a%a) (%d%d%d%d) (%d%d):(%d%d):(%d%d) GMT$")
+    local months = { Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
+        Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12 }
+    day, year, hour, minute, second = tonumber(day), tonumber(year), tonumber(hour), tonumber(minute), tonumber(second)
+    month = months[month]
+    if not day or not month or not year or year < 1601 or not hour or hour > 23
+        or not minute or minute > 59 or not second or second > 59 then return nil end
+    local leap = year % 4 == 0 and (year % 100 ~= 0 or year % 400 == 0)
+    local lengths = { 31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+    if day < 1 or day > lengths[month] then return nil end
+    local function beforeYear(y)
+        y = y - 1
+        return y * 365 + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400)
+    end
+    local days = beforeYear(year) - beforeYear(1970) + day - 1
+    for index = 1, month - 1 do days = days + lengths[index] end
+    return ((days * 24 + hour) * 60 * 60 + minute * 60 + second) * 1000
+end
+
+local function cookieHeader(address, isForm)
+    local now = os.epoch and os.epoch("utc")
+    local path = address.path:match("^[^?]*")
+    local crossSite = current and current.host ~= address.host
+    local kept, matches, changed = {}, {}, false
+    for _, cookie in ipairs(siteData.cookies) do
+        if cookie.expires and now and cookie.expires <= now then
+            changed = true
+        else
+            kept[#kept + 1] = cookie
+            if cookie.expires and not now then
+                siteWarning = siteWarning or "Cannot check cookie expiry without a UTC clock."
+            elseif cookie.host == address.host and cookiePathMatches(cookie.path, path)
+                and not (crossSite and (isForm or cookie.sameSite == "strict")) then
+                matches[#matches + 1] = cookie
+            end
+        end
+    end
+    if changed then siteData.cookies = kept; saveSiteData() end
+    table.sort(matches, function(a, b) return #a.path > #b.path end)
+    local values = {}
+    for _, cookie in ipairs(matches) do values[#values + 1] = cookie.name .. "=" .. cookie.value end
+    if #values > 0 then return table.concat(values, "; ") end
+end
+
+local function acceptCookie(address, raw)
+    if type(raw) ~= "string" or #raw > 8192 then
+        siteWarning = siteWarning or "Ignored an invalid Set-Cookie header."
+        return
+    end
+    local parts = {}
+    for part in (raw .. ";"):gmatch("(.-);") do
+        parts[#parts + 1] = part:match("^%s*(.-)%s*$")
+    end
+    local name, value = (parts[1] or ""):match("^([^=]+)=(.*)$")
+    if name and (name:sub(1, 7) == "__Host-" or name:sub(1, 9) == "__Secure-") then
+        siteWarning = siteWarning or "Ignored a secure-prefix cookie: secure transport is not verified."
+        return
+    end
+    local path = address.path:match("^[^?]*")
+    local defaultPath = path:match("^(.*)/") or ""
+    if defaultPath == "" then defaultPath = "/" end
+    local cookie = { host = address.host, path = defaultPath, name = name, value = value, sameSite = "lax" }
+    local maxAge, expires
+    for index = 2, #parts do
+        local key, attribute = parts[index]:match("^([^=]+)=(.*)$")
+        key = (key or parts[index]):match("^%s*(.-)%s*$"):lower()
+        if attribute then attribute = attribute:match("^%s*(.-)%s*$") end
+        if key == "secure" then
+            siteWarning = siteWarning or "Ignored a Secure cookie: secure transport is not verified."
+            return
+        elseif key == "domain" then
+            if not attribute or attribute:lower():gsub("^%.", "") ~= address.host then
+                siteWarning = siteWarning or "Ignored a cookie with an unsupported domain."
+                return
+            end
+        elseif key == "path" then
+            if attribute and attribute:sub(1, 1) == "/" then cookie.path = attribute end
+        elseif key == "max-age" then
+            if not attribute or not attribute:match("^%-?%d+$") then
+                siteWarning = siteWarning or "Ignored a cookie with an invalid Max-Age."
+                return
+            end
+            maxAge = tonumber(attribute)
+            if not maxAge or maxAge == math.huge or maxAge == -math.huge then
+                siteWarning = siteWarning or "Ignored a cookie with an invalid Max-Age."
+                return
+            end
+        elseif key == "expires" then
+            expires = attribute
+        elseif key == "samesite" then
+            local mode = attribute and attribute:lower()
+            if mode ~= "lax" and mode ~= "strict" then
+                siteWarning = siteWarning or "Ignored a cookie with an unsupported SameSite value."
+                return
+            end
+            cookie.sameSite = mode
+        end
+    end
+    if maxAge then
+        local now = os.epoch and os.epoch("utc")
+        if not now then siteWarning = siteWarning or "Cannot save an expiring cookie without a UTC clock."; return end
+        cookie.expires = now + math.max(-1, math.min(maxAge, 34560000)) * 1000
+    elseif expires then
+        cookie.expires = httpDate(expires)
+        if not cookie.expires then siteWarning = siteWarning or "Ignored a cookie with an invalid Expires date."; return end
+        if not os.epoch then siteWarning = siteWarning or "Cannot save an expiring cookie without a UTC clock."; return end
+    end
+    if not validCookie(cookie) then siteWarning = siteWarning or "Ignored an invalid cookie."; return end
+    local index
+    for i, existing in ipairs(siteData.cookies) do
+        if existing.host == cookie.host and existing.path == cookie.path and existing.name == cookie.name then
+            index = i
+            break
+        end
+    end
+    local now = os.epoch and os.epoch("utc")
+    if cookie.expires and now and cookie.expires <= now then
+        if index then table.remove(siteData.cookies, index); saveSiteData() end
+    else
+        local hostSize = #cookie.name + #cookie.value + 3
+        for i, existing in ipairs(siteData.cookies) do
+            if i ~= index and existing.host == cookie.host then
+                hostSize = hostSize + #existing.name + #existing.value + 3
+            end
+        end
+        if hostSize > 8192 or not index and #siteData.cookies >= 100 then
+            siteWarning = siteWarning or "Cookie storage is full."
+        elseif index then
+            siteData.cookies[index] = cookie
+            saveSiteData()
+        else
+            siteData.cookies[#siteData.cookies + 1] = cookie
+            saveSiteData()
+        end
+    end
+end
+
+local function receiveCookies(address, headers)
+    for key, value in pairs(type(headers) == "table" and headers or {}) do
+        if type(key) == "string" and key:lower() == "set-cookie" then
+            if type(value) == "string" then acceptCookie(address, value)
+            elseif type(value) == "table" then
+                for _, entry in ipairs(value) do acceptCookie(address, entry) end
+            else siteWarning = siteWarning or "Ignored an invalid Set-Cookie header." end
+        end
+    end
+end
+
+local function loginFields(form, page)
+    if form.error or form.method ~= "post" or form.autocomplete == "off" or not page then return end
+    local action = form.action == "" and { host = page.host, path = page.path }
+        or parseAddress(form.action, page)
+    if not action or action.host ~= page.host then return end
+    local username, password, names = nil, nil, {}
+    for _, field in ipairs(form.fields) do
+        if names[field.name] then return end
+        names[field.name] = true
+        if field.kind == "password" then
+            if password or field.readonly or field.autocomplete == "off"
+                or field.autocomplete == "new-password" then return end
+            password = field
+        elseif field.kind == "text" and not field.readonly and field.autocomplete ~= "off"
+            and (field.autocomplete == "username" or field.name:lower() == "username"
+                or field.name:lower() == "user" or field.name:lower() == "email"
+                or field.name:lower() == "login") then
+            if username then return end
+            username = field
+        end
+    end
+    if username and password then return username, password, action end
+end
+
+local function findLogin(page, action, usernameField, passwordField)
+    for index, login in ipairs(siteData.logins) do
+        if login.host == page.host and login.page == page.path and login.action == action.path
+            and login.usernameField == usernameField.name and login.passwordField == passwordField.name then
+            return login, index
+        end
+    end
+end
+
+local function autofillLogins(page, pageForms)
+    for _, form in ipairs(pageForms) do
+        local username, password, action = loginFields(form, page)
+        if username and password.value == "" then
+            local login = findLogin(page, action, username, password)
+            if login and (username.value == "" or username.value == login.username) then
+                username.value, password.value = login.username, login.password
+                username.autofilled, password.autofilled = true, true
             end
         end
     end
@@ -710,7 +1005,7 @@ local function saveDownload(filename, contents)
     return true, destination
 end
 
-local function openPage(address, addHistory, postBody)
+local function openPage(address, addHistory, postBody, isForm)
     local ip = type(wifi) == "table" and type(wifi.getIP) == "function" and wifi.getIP()
     if not ip or ip == "" then
         message = "Connect to Wi-Fi in the launcher first."
@@ -720,21 +1015,31 @@ local function openPage(address, addHistory, postBody)
     term.setCursorPos(1, select(2, term.getSize()) - 1)
     term.clearLine()
     term.write(message)
+    siteWarning = nil
     local response, err
+    local headers = {}
+    local cookie = cookieHeader(address, isForm)
+    if cookie then headers.Cookie = cookie end
+    if address.host == "rift.local" and (not isForm or current and current.host == address.host) then
+        headers["X-Rift-Web-Session"] = siteData.session
+        if not siteStorageReady then siteWarning = "Private site storage is unavailable; the session will not persist." end
+    end
     if postBody ~= nil then
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
         response, err = browserHttp.post(address.host, address.path, postBody, {
-            timeout = 5, headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
+            timeout = 5, headers = headers,
         })
     else
-        response, err = browserHttp.get(address.host, address.path, { timeout = 5 })
+        response, err = browserHttp.get(address.host, address.path, { timeout = 5, headers = headers })
     end
     if not response then
         message = "Request failed: " .. tostring(err or "unknown error")
-        return
+        return false
     end
+    receiveCookies(address, response.headers)
     if type(response.body) ~= "string" then
         message = "HTTP " .. tostring(response.status) .. ": response is not a text page."
-        return
+        return false
     end
     if addHistory then
         if current then history[#history + 1] = current end
@@ -776,8 +1081,11 @@ local function openPage(address, addHistory, postBody)
         return
     end
     body, links, forms, pageTitle, pageStyles = renderBody(response.body, contentType)
+    if response.ok then autofillLogins(address, forms) end
     offset = 1
-    if response.ok then message = nil else message = "HTTP " .. tostring(response.status) end
+    if siteWarning then message = siteWarning
+    elseif response.ok then message = nil else message = "HTTP " .. tostring(response.status) end
+    return response.ok
 end
 
 local function goBack()
@@ -873,23 +1181,53 @@ local function encodeFormValue(value)
     end))
 end
 
-local function finishForm(form, address, values, button, confirm)
+local function finishForm(form, address, values, button, fieldValues)
     if button and button.name and button.name ~= "" then
         values[#values + 1] = encodeFormValue(button.name) .. "=" .. encodeFormValue(button.value)
     end
-    local confirmation = confirm("Submit to " .. address.host .. "? [y/N]: ")
-    if not confirmation then return end
-    confirmation = confirmation:lower():match("^%s*(.-)%s*$")
-    if confirmation ~= "y" and confirmation ~= "yes" then
-        message = "Form cancelled."
-        return
+    local page = current
+    local usernameField, passwordField, action = loginFields(form, page)
+    local login
+    if usernameField and fieldValues[usernameField] and fieldValues[usernameField] ~= ""
+        and fieldValues[passwordField] and fieldValues[passwordField] ~= "" then
+        login = {
+            host = page.host, page = page.path, action = action.path,
+            usernameField = usernameField.name, passwordField = passwordField.name,
+            username = fieldValues[usernameField], password = fieldValues[passwordField],
+        }
     end
     local encoded = table.concat(values, "&")
+    local ok
     if form.method == "get" then
         address.path = address.path:match("^[^?]*") .. (#encoded > 0 and "?" .. encoded or "")
-        openPage(address, true)
+        ok = openPage(address, true, nil, true)
     else
-        openPage(address, true, encoded)
+        ok = openPage(address, true, encoded, true)
+    end
+    if ok and login then
+        if not validLogin(login) then message = "Login is too long to save."; return end
+        local existing, index = findLogin(page, action, usernameField, passwordField)
+        if existing and existing.username == login.username and existing.password == login.password then return end
+        if not siteStorageReady then
+            message = "Private site storage is unavailable; login was not saved."
+            return
+        end
+        if not index and #siteData.logins >= 50 then message = "Saved login storage is full."; return end
+        local answer = promptLine("Save login for " .. page.host .. "? [y/N]: ")
+        answer = answer and answer:lower():match("^%s*(.-)%s*$")
+        if answer == "y" or answer == "yes" then
+            local previous = index and siteData.logins[index]
+            if index then siteData.logins[index] = login
+            else siteData.logins[#siteData.logins + 1] = login end
+            if saveSiteData() then
+                message = siteWarning or "Login saved in private profile storage."
+            else
+                if index then siteData.logins[index] = previous else table.remove(siteData.logins) end
+                message = siteWarning
+            end
+        else
+            message = siteWarning or "Login not saved."
+        end
     end
 end
 
@@ -912,7 +1250,7 @@ end
 local function submitInline(form, button)
     local address = formAddress(form)
     if not address then return end
-    local values = {}
+    local values, fieldValues = {}, {}
     local function add(name, value)
         values[#values + 1] = encodeFormValue(name) .. "=" .. encodeFormValue(value)
     end
@@ -931,11 +1269,9 @@ local function submitInline(form, button)
             message = field.name:gsub("%c", "?") .. " is required."
             return
         end
-        if value ~= nil then add(field.name, value) end
+        if value ~= nil then add(field.name, value); fieldValues[field] = value end
     end
-    finishForm(form, address, values, button, function(prompt)
-        return promptLine(prompt)
-    end)
+    finishForm(form, address, values, button, fieldValues)
 end
 
 local function activateWidget(form, widget)
@@ -983,9 +1319,8 @@ local function submitForm(form)
     term.clear()
     term.setCursorPos(1, 1)
     print("Form: " .. form.method:upper() .. " wifi://" .. address.host .. address.path)
-    print("Wi-Fi traffic is not private. Do not send sensitive information.")
     print("Enter :cancel at any prompt to cancel.")
-    local values = {}
+    local values, fieldValues = {}, {}
     local function formInput(mask, default)
         local value = read(mask, nil, nil, default)
         if value == ":cancel" then
@@ -1051,6 +1386,7 @@ local function submitForm(form)
                 if field.required and value == "" then print("This field is required.") end
             until not field.required or value ~= ""
             add(field.name, value)
+            fieldValues[field] = value
         end
     end
     local button
@@ -1075,10 +1411,7 @@ local function submitForm(form)
         until selection
         button = form.buttons[selection]
     end
-    finishForm(form, address, values, button, function(prompt)
-        write(prompt)
-        return formInput()
-    end)
+    finishForm(form, address, values, button, fieldValues)
 end
 
 local TOOLBAR = {
@@ -1090,6 +1423,23 @@ local TOOLBAR = {
     { label = "B", command = "bookmarks" },
 }
 local dragging = false
+
+local function clearSiteData()
+    local previous = siteData
+    siteData = { version = 1, session = newWebSession(), cookies = {}, logins = {} }
+    if siteStorageReady and not saveSiteData() then
+        siteData = previous
+        message = siteWarning
+        return
+    end
+    for _, form in ipairs(forms or {}) do
+        for _, field in ipairs(form.fields or {}) do
+            if field.autofilled then field.value, field.autofilled = "", nil end
+        end
+    end
+    message = siteStorageReady and "Private site data cleared."
+        or "Cleared in memory only; private storage is unavailable."
+end
 
 local function writeCells(line, first, width)
     local column = 1
@@ -1327,6 +1677,8 @@ while true do
         toggleBookmark()
     elseif command == "bookmarks" then
         bookmarkMenu()
+    elseif command == "clear site data" then
+        clearSiteData()
     elseif command == "reload" then
         if current then openPage(current, false) else message = "No page to reload." end
     elseif command:match("^form%s") or command == "form" then

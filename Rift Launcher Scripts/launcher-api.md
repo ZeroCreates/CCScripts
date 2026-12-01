@@ -160,9 +160,11 @@ their payloads must be implemented by the server; this helper is not a general
 internet HTTP client.
 
 `rift.networkSession` is the current launcher network-session identifier. It
-helps match responses but is not a secret or authentication mechanism. Wi-Fi
-responses are broadcast and traffic is not private or authenticated; do not
-send sensitive data over untrusted networks.
+helps match responses but is not a secret or authentication mechanism. HTTP
+responses are broadcast to clients on the requester's router. Password-protected
+wireless links are encrypted, but open wireless traffic is readable and the
+HTTP exchange is not end-to-end private. Do not send sensitive data over
+untrusted networks.
 
 ## Rift accounts
 

@@ -129,7 +129,45 @@ Names and values are URL-encoded and joined with `&`; spaces become `+`.
 For GET, the encoded fields replace the action's existing query string. For
 POST, the action's query is retained and fields are sent in the request body.
 The selected submit button's name and value are included when it has a name.
-The user must confirm the destination before submission.
+Forms are submitted without a destination confirmation. On color terminals,
+finishing the only editable text field also submits the form.
+
+## Private site data
+
+The browser stores cookies, saved logins, and its Rift website session in the
+launcher's per-profile private storage. This storage uses a local encryption
+key; it does not protect against access to the computer or change the network's
+security. Without private storage, cookies and the
+Rift session last only for the current browser run, and logins cannot be saved.
+Storage errors are displayed.
+
+The browser accepts `Set-Cookie` headers as a string or an array of strings and
+sends matching cookies in `Cookie` headers. Cookies are restricted to the
+exact host that set them; `Domain` is accepted only when it names that host.
+`Path`, `Max-Age`, RFC 1123 GMT `Expires`, and `SameSite=Lax` or `Strict` are
+supported. `Max-Age` is capped at 400 days. Session cookies are kept across
+browser restarts. Expired cookies are removed. `Secure`, `__Secure-`, `__Host-`,
+and `SameSite=None` cookies are rejected because the browser cannot verify
+end-to-end secure transport.
+Cookies are not sent on cross-site form submissions, and strict cookies are not
+sent on cross-site navigation. This is a deliberately limited cookie
+implementation, not a full HTTP browser cookie jar.
+The browser stores at most 100 cookies, with at most 8192 bytes of cookie
+names and values per host, and at most 50 saved logins.
+
+After a same-host POST form with one username and one password receives a
+successful HTTP response, the browser asks whether to save the entered login.
+HTTP success does not prove that the site accepted the credentials. Username
+fields must be named `username`, `user`, `email`, or `login`, or use
+`autocomplete="username"`. Forms and fields with `autocomplete="off"` and
+password fields with `autocomplete="new-password"` are not saved or filled.
+Saved credentials are filled only on the same host, page address, form action,
+and field names; they are never submitted automatically. The browser does not
+independently authenticate website identities.
+
+Enter `clear site data` in the address/command prompt to remove all browser
+cookies and saved logins and rotate the Rift session identifier. This clears
+local data, not sessions held by remote servers. Bookmarks are retained.
 
 ## Downloads
 
@@ -194,5 +232,27 @@ The `/readme` route demonstrates the download response format, subject to the
 current limitation above. Decode and validate form data on the server before
 using it; the example displays the encoded body only.
 
-Wi-Fi traffic is not private or authenticated. Do not send sensitive information
-or treat password masking as network security.
+Password-protected wireless links are encrypted; open wireless traffic is
+readable. `wifi_http` responses are broadcast to clients on the requester's
+router, so the exchange is not end-to-end private. Password masking only
+hides input on the screen.
+
+## Rift Network
+
+The browser sends an `X-Rift-Web-Session` header only to `rift.local` so its
+website can keep a separate sign-in. The session identifier persists in private
+profile storage, and the server saves website sign-ins in `web-sessions.db` so
+they survive server restarts. An address change may require signing in again.
+Sign out on the home page to revoke that session. Clearing browser site data
+rotates the identifier but does not revoke the server-side session. Server
+administrators can revoke all website sessions by stopping the server and
+removing both `web-sessions.db` and `web-sessions.db.bak`. These files contain
+session identifiers and must be protected. The server stores up to 4096 website sessions; launcher app
+sessions remain temporary. Sign in on the home page. The website provides
+Jobs, Market, and Mail actions and the Casino wallet. Blackjack and Texas
+Hold'em still require the Casino app. Service navigation separates the board,
+forms, orders, and provider tools into smaller views. Select a job or product
+to prefill its ID; select a message and use Read to open it. For a
+multi-product Market order, enter matching comma-separated product IDs and
+quantities. The server requires `rift-server-web.lua` beside `rift-server.lua`;
+the server updater installs it.
